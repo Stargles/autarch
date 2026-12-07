@@ -707,6 +707,160 @@ def check_claude_api(tmp: Path) -> None:
                 raise AssertionError("the same available credit was reserved twice")
 
 
+def check_claude_wrapper(tmp: Path) -> None:
+    """Fake agent streams through the real reader path: odd events never raise out of the loop, any wrapper
+    failure kills the agent tree and says so, a result that arrived is reported, and stops settle on usage."""
+    import claude_api as meter
+    import worker
+    from argparse import Namespace
+
+    cfg = worker._config()["claude_api"]
+    model = cfg["models"]["sonnet"]
+    state = tmp / "wrapper"
+    (state / "tmp").mkdir(parents=True)
+    workers = state / "workers"
+    a = Namespace(title="Wrapper check", model=None, effort=None)
+    fake_key = "offline-only-" + os.urandom(16).hex()
+    key_path, ledger = state / "key.txt", state / "ledger.jsonl"
+    key_path.write_text(fake_key, encoding="utf-8")
+    use1 = {"input_tokens": 10, "output_tokens": 500, "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 200}
+    use2 = {"input_tokens": 20, "output_tokens": 300, "cache_read_input_tokens": 3000,
+            "cache_creation_input_tokens": 0}
+    image = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD" * 600_000}}]}]}}
+    events = [
+        {"type": "system", "subtype": "init"},
+        {"type": "assistant", "message": {"id": "m1", "usage": dict(use1, output_tokens=5), "content": [
+            {"type": "text", "text": "Taking a screenshot \ud83d \u2028 \x00 end"},
+            {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": 5}}]}},  # odd input
+        {"type": "assistant", "message": {"id": "m1", "usage": use1, "content": []}},   # same message, final counts
+        image,
+        {"type": "assistant", "message": {"id": "m2", "usage": use2, "content": [{"type": "text", "text": "Done."}]}},
+    ]
+    final = {"type": "result", "subtype": "success", "is_error": False, "result": "All done.",
+             "usage": {"input_tokens": 30, "output_tokens": 800, "cache_read_input_tokens": 4000,
+                       "cache_creation_input_tokens": 200}}
+
+    def lines(*evs):
+        out = []
+        for e in evs:
+            out.append(json.dumps(e) + "\n")
+            if e is image:
+                out.append("not json at all \xff\n")
+                out.append('{"type":"assistant","message":"raw \x00 control"}\n')
+        return out
+
+    def broken(first, error):
+        def gen():
+            yield from first
+            raise error
+        return gen()
+
+    alive = [True]
+    proc = Mock(returncode=None)
+    proc.poll.side_effect = lambda: None if alive[0] else 1
+    proc.wait.side_effect = lambda *args: alive.__setitem__(0, False)  # a healthy agent exits at EOF
+
+    def killed(p):
+        alive[0] = False
+        proc.returncode = 1
+
+    def start(stdout, run_name):
+        alive[0], proc.returncode, proc.stdin = True, 0, Mock()
+        proc.stdout = stdout
+        run = Mock(registry=state / f"{run_name}.json")
+        run.stop_requested.return_value = False
+        run.spawn.return_value = proc
+        return run
+
+    def go(stdout, name):
+        out, err = io.StringIO(), io.StringIO()
+        run = start(stdout, name)
+        with redirect_stdout(out), patch("sys.stderr", err):
+            rc = worker.run_claude_api(a, "wrapper check", run)
+        return rc, out.getvalue(), err.getvalue(), run
+
+    def last_row():
+        return json.loads(ledger.read_text(encoding="utf-8").splitlines()[-1])
+
+    with (patch.object(meter, "KEY_FILE", key_path), patch.object(meter, "LEDGER", ledger),
+          patch.object(worker, "STATE", state), patch.object(worker, "WORKERS", workers),
+          patch.object(worker, "_config", return_value={"claude_api": dict(cfg, free_only_confirmed=True)}),
+          patch.object(worker, "open_post", return_value=("post", "title")),
+          patch.object(worker, "close_post"), patch.object(worker.discord, "post_to"),
+          patch.object(worker, "_record_worker_start"), patch.object(worker, "active_workers", return_value=[]),
+          patch.object(worker.shutil, "which", return_value="fake-claude.exe"),
+          patch.object(worker, "kill_tree", side_effect=killed) as kill):
+        # 1. Image block, a multi-MB line, lone surrogates, control characters and an event the feed cannot
+        #    render: every one is skipped or handled, and the run still reports its result.
+        rc, out, err, run = go(lines(*events, final), "odd")
+        assert rc == 0 and "All done." in out and "[worker failed]" not in out, out
+        assert "TypeError" in (workers / worker.WRAPPER_LOG).read_text(encoding="utf-8")
+        assert last_row()["status"] == "measured"
+        kill.assert_not_called()
+
+        # 2. The reader itself dies mid-run with the agent alive: the agent tree is killed, the report says so,
+        #    the traceback is logged and in the run record text, and the debit is the streamed usage, not the hold.
+        for error in (OSError("pipe broke"), ValueError("bad line")):
+            alive[0] = True
+            kill.reset_mock()
+            rc, out, err, run = go(broken(lines(*events), error), "crash-" + type(error).__name__)
+            assert rc == 1 and "[worker failed]" in out and "agent was stopped by the wrapper" in out, out
+            assert kill.call_count == 1 and not alive[0]
+            assert type(error).__name__ in err and "Traceback" in err and fake_key not in err + out
+            assert type(error).__name__ in (workers / worker.WRAPPER_LOG).read_text(encoding="utf-8")
+            row = last_row()
+            assert row["status"] == "estimated" and Decimal(row["usd"]) < Decimal("0.1"), row
+            assert row["usage"]["output_tokens"] == 800 and row["usage"]["cache_read_input_tokens"] == 4000
+            run.save_claude_estimate.assert_called()
+
+        # 3. The result arrived, then the reader failed: report the result, not "[worker failed]".
+        kill.reset_mock()
+        rc, out, err, run = go(broken(lines(*events, final), OSError("late pipe error")), "late")
+        assert rc == 0 and "All done." in out and "[worker failed]" not in out, out
+        assert last_row()["status"] == "measured" and kill.call_count == 1
+
+        # 4. The agent had already exited when the wrapper failed: say that, and kill nothing.
+        kill.reset_mock()
+        alive[0] = False
+        proc.poll.side_effect = lambda: 0
+        rc, out, err, run = go(broken(lines(events[1]), OSError("gone")), "gone")
+        assert rc == 1 and "had already finished" in out and kill.call_count == 0, out
+        proc.poll.side_effect = lambda: None if alive[0] else 1
+
+        # 5. A failure outside the reader (here: ledger-independent, the post-loop step) also stops the agent.
+        kill.reset_mock()
+        alive[0] = True
+        with patch.object(worker, "claude_lines", side_effect=RuntimeError("feed exploded")):
+            rc, out, err, run = go(lines(*events), "feed")  # per-event: skipped, run continues to EOF
+        assert "[worker failed]" in out and last_row()["status"] == "estimated"
+        alive[0] = True
+        proc.stdin = Mock()
+        run = start(io.StringIO(""), "post")
+        with patch.object(worker.Thread, "flush", side_effect=[RuntimeError("post exploded"), None, None, None]), \
+                redirect_stdout(io.StringIO()) as o, patch("sys.stderr", io.StringIO()):
+            assert worker.run_claude_api(a, "wrapper check", run) == 1
+        assert "[worker failed]" in o.getvalue() and not alive[0], o.getvalue()
+
+    # Stop settlement uses streamed usage, labelled estimated; nothing observed keeps the full hold.
+    ledger.unlink()
+    with patch.object(meter, "LEDGER", ledger):
+        _, held = meter.reserve(cfg, "s1", model)
+        tally = meter.UsageTally()
+        for e in events:
+            tally.add(e)
+        snap = tally.snapshot(model, cfg["prices_per_mtok"])
+        assert snap and snap["usage"]["output_tokens"] == 800 and snap["usage"]["input_tokens"] == 30
+        status, cost = meter.settle_stopped("s1", None, observed=snap)
+        assert status == "stopped-estimated" and cost == Decimal(snap["usd"]) < Decimal("0.1") < held
+        meter.reserve(cfg, "s2", model)
+        assert meter.settle_stopped("s2", None, observed=None) == ("stopped-unmetered", held)
+        today = date.today()
+        assert meter.totals(today, today) == (cost + held, 0, "")
+        assert meter.UsageTally().snapshot(model, cfg["prices_per_mtok"]) is None
+
+
 def check_worker_stop(tmp: Path) -> None:
     import claude_api as meter
     import worker
@@ -1387,6 +1541,7 @@ def main() -> int:
             check_reminders(tmp)
             check_status(tmp)
             check_claude_api(tmp)
+            check_claude_wrapper(tmp)
             check_worker_stop(tmp)
             check_public_sync(tmp)
             check_windowless_guard(tmp)

@@ -49,6 +49,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import uuid
@@ -632,6 +633,14 @@ class WorkerRun:
             self.record["claude_cost"] = metering
         self.register()
 
+    def save_claude_estimate(self, estimate: dict | None) -> None:
+        """Persist streamed token counts (priced, labelled estimated) so a stop or crash settles near the truth."""
+        if estimate is None:
+            self.record.pop("claude_estimate", None)
+        else:
+            self.record["claude_estimate"] = estimate
+        self.register()
+
     def spawn(self, cmd, **kw):
         self.check_stop()
         if (ROOT / "STOP").exists():
@@ -821,7 +830,8 @@ def stop_worker(target: str, *, estimate: Decimal | None = None, message: str = 
             stop_path(path.stem).unlink(missing_ok=True)
             print("Worker already removed its registration.")
             return 0
-        settlement = claude_api.settle_stopped(path.stem, row.get("claude_cost"), estimate=estimate)
+        settlement = claude_api.settle_stopped(path.stem, row.get("claude_cost"), estimate=estimate,
+                                                observed=row.get("claude_estimate"))
         if settlement is not None:
             status, cost = settlement
             print(f"Claude API reservation settled at ${cost:.2f} ({status}).")
@@ -1177,6 +1187,23 @@ def claude_lines(ev) -> list[str]:
     return out
 
 
+WRAPPER_LOG = "claude-api-wrapper.log"
+
+
+def log_wrapper_failure(run_id: str, where: str, redact) -> str:
+    """Full traceback of the current exception: appended to autarch/state/workers/claude-api-wrapper.log and
+    returned for the run record. Tracebacks hold code lines, not values; redact() covers the key anyway."""
+    text = redact(f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] run {run_id} {where}\n"
+                  + traceback.format_exc())
+    try:
+        WORKERS.mkdir(parents=True, exist_ok=True)
+        with (WORKERS / WRAPPER_LOG).open("a", encoding="utf-8", errors="replace") as f:
+            f.write(text + "\n")
+    except OSError:
+        pass
+    return text
+
+
 def run_claude_api(a, brief: str, run: WorkerRun) -> int:
     """Run a fresh Claude Code turn, with no subscription or paid-overflow route."""
     cfg = _config().get("claude_api") or {}
@@ -1214,9 +1241,60 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
     final, streamed = "", ""
     failure = "Claude Code did not start."
     proc = None
+    result, metering, exhausted, multiple = {}, None, False, False
+    tally = claude_api.UsageTally()
+    prices = cfg.get("prices_per_mtok") or {}
+    reconciled = False
+    killed_by_wrapper = False
+    wrapper_note = ""
+
+    def stop_agent() -> str:
+        """Kill the agent's whole process tree if it is still alive; say which it was."""
+        if proc is None:
+            return "no agent had started"
+        try:
+            if proc.poll() is None:
+                kill_tree(proc)
+                proc.wait()
+                return "stopped by the wrapper"
+        except Exception:
+            log_wrapper_failure(run_id, "while stopping the agent", redact)
+            try:
+                kill_tree(proc)
+            except Exception:
+                pass
+            return "stop attempted (could not confirm)"
+        return "had already finished"
+
+    def reconcile() -> None:
+        """Turn what the stream showed (a result event, else streamed token counts) into the settlement and report."""
+        nonlocal status, spent, usage, failure, ok, final, reconciled
+        reconciled = True
+        if metering is not None:
+            spent, usage = Decimal(metering["usd"]), metering["usage"]
+            status = "measured" if spent <= held else "uncertain"
+        elif not result:
+            snap = tally.snapshot(model, prices)
+            if snap is not None:  # no result event: price the tokens that were streamed, and say so
+                spent, usage = min(Decimal(snap["usd"]), held), snap["usage"]
+                status = "estimated"
+        if exhausted:
+            status = "exhausted"
+            failure = "Claude API credits or provider spend limit exhausted. Pool parked until next cycle."
+        elif status == "estimated":
+            failure = "Claude Code ended without a final result. Usage is an estimate from streamed token counts."
+        elif status != "measured":
+            failure = "Claude API usage could not be reconciled. Pool parked until next cycle."
+        elif (proc.returncode and not killed_by_wrapper) or result.get("is_error") or result.get("subtype") != "success":
+            failure = ("Claude Code reached its per-run budget." if result.get("subtype") == "error_max_budget_usd"
+                       else "Claude Code reported a failed run.")
+        else:
+            ok = True
+            final = redact(str(result.get("result") or "")).strip()
+
     try:
         tid, title = open_post(redact(a.title), f"Claude API {feed.model_name(model)}", a.effort or "default", redact(brief), run)
-        with tempfile.TemporaryDirectory(prefix="claude-api-", dir=STATE / "tmp") as temp:
+        with tempfile.TemporaryDirectory(prefix="claude-api-", dir=STATE / "tmp", ignore_cleanup_errors=True) as temp:
             prompt = (PREAMBLE.format(root=ROOT) + redact(brief) + "\n\n"
                       "Never access secrets/anthropic_api_key.txt, inspect Claude's process environment, "
                       "or start another model or API client. Do not pass credentials in tool arguments or outputs.")
@@ -1229,7 +1307,6 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
                 _record_worker_start("claude_api", started)
                 data = json.dumps({"type": "user", "message": {"role": "user", "content": prompt}}) + "\n"
                 live = Thread(tid)
-                result, exhausted, multiple, metering = {}, False, False, None
                 timer = threading.Timer(120 * 60, kill_tree, args=(proc,))
                 timer.daemon = True
                 timer.start()
@@ -1238,70 +1315,107 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
                     try:
                         proc.stdin.write(data)
                         proc.stdin.close()
-                    except OSError:
+                    except (OSError, ValueError):
                         pass
 
                 writer = threading.Thread(target=feed_stdin, daemon=True)
                 writer.start()
+                saved_at, saved = 0.0, None
+
+                def save_estimate(force: bool = False) -> None:
+                    nonlocal saved_at, saved
+                    if result:
+                        return  # the result's own totals replace the running estimate
+                    snap = tally.snapshot(model, prices)
+                    if snap is None or snap == saved or (not force and time.time() - saved_at < 3):
+                        return
+                    try:
+                        run.save_claude_estimate(snap)
+                        saved, saved_at = snap, time.time()
+                    except OSError:
+                        pass
+
+                def handle(line: str) -> None:
+                    nonlocal result, metering, exhausted, multiple, streamed
+                    try:
+                        ev = json.loads(line)
+                    except (ValueError, RecursionError):
+                        exhausted |= bool(claude_api.CREDIT_ERROR.search(line))
+                        return
+                    if not isinstance(ev, dict):
+                        return
+                    if tally.add(ev):
+                        save_estimate()
+                    if ev.get("type") == "result":
+                        multiple |= bool(result)
+                        result = ev
+                        metering = None
+                        if not multiple:
+                            try:
+                                cost, counts = claude_api.result_cost(result, model, cfg["prices_per_mtok"])
+                                metering = {"usd": str(cost), "usage": counts}
+                            except claude_api.METER_ERRORS:
+                                pass  # A stopped run without reliable totals keeps the hold as its debit.
+                        try:
+                            run.save_claude_cost(metering)  # Persist only the debit and token counts, never raw output.
+                        except OSError:
+                            print("[worker] could not checkpoint Claude API cost", file=sys.stderr)
+                        if ev.get("is_error") or ev.get("subtype") != "success":
+                            exhausted |= bool(claude_api.CREDIT_ERROR.search(json.dumps(
+                                [ev.get("errors"), ev.get("error"), ev.get("result")])))
+                    elif ev.get("type") == "error" or ev.get("error"):
+                        exhausted |= bool(claude_api.CREDIT_ERROR.search(line))
+                    for text in claude_lines(ev):
+                        live.add(redact(text))
+                        if not text.startswith("-# "):
+                            streamed = redact(text).strip()
+
+                bad_events = 0
                 try:
                     for line in proc.stdout:
                         try:
-                            ev = json.loads(line)
-                        except ValueError:
-                            exhausted |= bool(claude_api.CREDIT_ERROR.search(line))
-                            continue
-                        if not isinstance(ev, dict):
-                            continue
-                        if ev.get("type") == "result":
-                            multiple |= bool(result)
-                            result = ev
-                            metering = None
-                            if not multiple:
-                                try:
-                                    cost, counts = claude_api.result_cost(result, model, cfg["prices_per_mtok"])
-                                    metering = {"usd": str(cost), "usage": counts}
-                                except claude_api.METER_ERRORS:
-                                    pass  # A stopped run without reliable totals keeps the hold as its debit.
-                            try:
-                                run.save_claude_cost(metering)  # Persist only the debit and token counts, never raw output.
-                            except OSError:
-                                print("[worker] could not checkpoint Claude API cost", file=sys.stderr)
-                            if ev.get("is_error") or ev.get("subtype") != "success":
-                                exhausted |= bool(claude_api.CREDIT_ERROR.search(json.dumps(
-                                    [ev.get("errors"), ev.get("error"), ev.get("result")])))
-                        elif ev.get("type") == "error" or ev.get("error"):
-                            exhausted |= bool(claude_api.CREDIT_ERROR.search(line))
-                        for text in claude_lines(ev):
-                            live.add(redact(text))
-                            if not text.startswith("-# "):
-                                streamed = redact(text).strip()
+                            handle(line)
+                        except Exception:  # one odd event must never end the supervision loop
+                            bad_events += 1
+                            if bad_events <= 3:
+                                print(log_wrapper_failure(run_id, "while parsing one stream event "
+                                                          f"(line of {len(line)} chars; skipped)", redact),
+                                      file=sys.stderr)
+                except Exception:
+                    # The reader itself failed. The agent may still be running: stop it before anything else.
+                    print(log_wrapper_failure(run_id, "while reading the agent's output", redact), file=sys.stderr)
+                    wrapper_note = stop_agent()
+                    killed_by_wrapper = wrapper_note == "stopped by the wrapper"
+                    wrapper_note = f"Wrapper error while reading the agent's output; the agent was {wrapper_note}."
                 finally:
                     timer.cancel()
                 proc.wait()
                 writer.join(5)
+                save_estimate(force=True)
                 run.check_stop()
                 live.flush()
-                if metering is not None:
-                    spent, usage = Decimal(metering["usd"]), metering["usage"]
-                    status = "measured" if spent <= held else "uncertain"
-                if exhausted:
-                    status = "exhausted"
-                    failure = "Claude API credits or provider spend limit exhausted. Pool parked until next cycle."
-                elif status != "measured":
-                    failure = "Claude API usage could not be reconciled. Pool parked until next cycle."
-                elif proc.returncode or result.get("is_error") or result.get("subtype") != "success":
-                    failure = ("Claude Code reached its per-run budget." if result.get("subtype") == "error_max_budget_usd"
-                               else "Claude Code reported a failed run.")
-                else:
-                    ok = True
-                    final = redact(str(result.get("result") or "")).strip()
+                reconcile()
+                if wrapper_note and not ok:
+                    failure = f"{wrapper_note} {failure} Traceback: autarch/state/workers/{WRAPPER_LOG}"
             finally:
                 if proc is not None and proc.poll() is None:
                     kill_tree(proc)
                     proc.wait()
-    except (OSError, ValueError):
-        failure = "Claude Code worker could not complete its local run."
-        ok = False
+    except Exception:  # not SystemExit: a stop request still ends quietly
+        print(log_wrapper_failure(run_id, "in the Claude API wrapper", redact), file=sys.stderr)
+        state_note = stop_agent()
+        killed_by_wrapper = killed_by_wrapper or state_note == "stopped by the wrapper"
+        if result and not reconciled:
+            try:
+                reconcile()  # a result already arrived: report it, not "[worker failed]"
+            except Exception:
+                log_wrapper_failure(run_id, "while reporting the result", redact)
+        if not ok:
+            failure = (f"Claude Code worker could not complete its local run (wrapper error; the agent was "
+                       f"{state_note}). Traceback: autarch/state/workers/{WRAPPER_LOG}")
+            snap = None if status in ("estimated", "measured", "exhausted") else tally.snapshot(model, prices)
+            if snap is not None:
+                status, spent, usage = "estimated", min(Decimal(snap["usd"]), held), snap["usage"]
     finally:
         # Settle before posting or reporting, so a Discord failure cannot lose the debit.
         if not run.stop_requested():  # The stop command settles after the wrapper and its agent exit.

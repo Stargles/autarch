@@ -148,7 +148,7 @@ def breakdown(start: date, today: date) -> tuple[Decimal, Decimal, Decimal, str]
                 status = "credit exhausted until next cycle"
             elif row["status"] == "uncertain":
                 status = status or "usage unverified until next cycle"
-            elif row["status"] not in {"measured", "cancelled"} and not (
+            elif row["status"] not in {"measured", "cancelled", "estimated"} and not (
                     event == "finish" and row["status"] in STOPPED_STATUSES):
                 raise ValueError("invalid Claude API ledger status")
     return spent, principal, sum((amount for _, amount in pending.values()), Decimal(0)), status
@@ -295,7 +295,8 @@ def finish(run_id: str, model: str, status: str, cost: Decimal, usage: dict | No
 
 
 def settle_stopped(run_id: str, metering: dict | None = None, *,
-                   estimate: Decimal | None = None) -> tuple[str, Decimal] | None:
+                   estimate: Decimal | None = None,
+                   observed: dict | None = None) -> tuple[str, Decimal] | None:
     """Release a stopped worker's hold once, without parking the pool. Caller has confirmed exit."""
     with ledger_lock():
         rows = [row for row in ledger_rows() if row["run"] == run_id]
@@ -314,6 +315,9 @@ def settle_stopped(run_id: str, metering: dict | None = None, *,
             status, cost, usage = "stopped-measured", money(metering["usd"]), metering["usage"]
         elif estimate is not None:
             status, cost, usage = "stopped-estimated", money(estimate), None
+        elif observed_cost(observed) is not None:
+            # Token counts streamed before the stop: priced, labelled estimated, never above the hold.
+            status, cost, usage = "stopped-estimated", min(observed_cost(observed), held), observed["usage"]
         else:
             status, cost, usage = "stopped-unmetered", held, None
         today = date.today()
@@ -322,6 +326,55 @@ def settle_stopped(run_id: str, metering: dict | None = None, *,
         append({"event": "finish", "run": run_id, "date": today.isoformat(), "model": reservation["model"],
                 "status": status, "usd": str(cost), "usage": usage})
         return status, cost
+
+
+class UsageTally:
+    """Running token counts from assistant events (each message repeats its usage while streaming, so keep
+    the largest value seen per message id). Used to price a run that stopped or crashed before its result."""
+
+    def __init__(self):
+        self.messages: dict[str, dict] = {}
+
+    def add(self, ev) -> bool:
+        """Fold in one stream event. Returns True when the totals changed. Never raises."""
+        try:
+            msg = ev.get("message") if isinstance(ev, dict) and ev.get("type") == "assistant" else None
+            use = msg.get("usage") if isinstance(msg, dict) else None
+            if not isinstance(use, dict):
+                return False
+            key = str(msg.get("id") or f"anon-{len(self.messages)}")
+            seen = self.messages.setdefault(key, dict.fromkeys(TOKEN_FIELDS, 0))
+            changed = False
+            for field in TOKEN_FIELDS:
+                n = use.get(field)
+                if type(n) is int and n > seen[field]:
+                    seen[field], changed = n, True
+            return changed
+        except Exception:
+            return False
+
+    def counts(self) -> dict:
+        return {f: sum(m[f] for m in self.messages.values()) for f in TOKEN_FIELDS}
+
+    def snapshot(self, model: str, pricing: dict) -> dict | None:
+        """{"usd", "usage", "estimated": True} or None when nothing priceable was observed."""
+        counts = self.counts()
+        if not any(counts.values()):
+            return None
+        try:
+            cost, counts = result_cost({"usage": counts}, model, pricing)
+        except METER_ERRORS:
+            return None
+        return {"usd": str(cost), "usage": counts, "estimated": True}
+
+
+def observed_cost(observed) -> Decimal | None:
+    try:
+        if isinstance(observed, dict) and observed.get("estimated") is True and isinstance(observed["usage"], dict):
+            return money(observed["usd"])
+    except (KeyError, ValueError):
+        pass
+    return None
 
 
 def reading(cfg: dict) -> str:
