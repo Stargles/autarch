@@ -16,7 +16,11 @@ the file part (Codex first), and do the memory part itself (memory is the princi
 4. **Scratch:** `autarch/state/tmp/` files other than briefs older than 3 days; stray files in the repo root or venture
    roots that no brief asked for (`git status --short` untracked) → delete or commit, say which.
 5. **Worker run records** `autarch/state/workers/runs/` older than 14 days → delete (results stay in #workflows).
-6. **Venture READMEs** current: live URLs, numbers, next step. Flag stale ones; don't rewrite strategy.
+6. **Venture READMEs** current: live URLs, numbers, next step. Flag stale ones; don't rewrite strategy. Each
+   README keeps a short "Strategy now" section (the per-venture review writes it); README under ~8 KB, history to
+   the venture's own `history.md`.
+6a. **ops/WATCHLIST.md** under ~15 KB: closed open loops and old check notes move to `ops/watch-runs/archive.md`;
+   keep every live asset row and the section 0 production cadence table intact.
 7. **Large local media** (mp4 under `ventures/**`) that is already uploaded: list with sizes; don't delete anything
    that hasn't been uploaded and verified (check the uploads records).
 8. Never touch: `secrets/`, `STOP`, `CHARTER.md`, `legacy/` (archive of v1; read-only), live state files the runner
