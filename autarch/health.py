@@ -416,6 +416,34 @@ def watchlist_warnings(root=HERE.parent, now=None):
     return out
 
 
+def cadence_warnings(root=HERE.parent, now=None):
+    """Rows of the "Production cadence" table in ops/WATCHLIST.md whose Next due is more than 1 day past (Eastern)."""
+    from datetime import date, timedelta
+    from clock import eastern_local
+    now = time.time() if now is None else now
+    today = eastern_local(datetime.fromtimestamp(now, timezone.utc)).date()
+    try:
+        text = (root / "ops" / "WATCHLIST.md").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    out, in_section = [], False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            in_section = line.startswith("## 0.")
+        if not in_section:
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if not line.lstrip().startswith("|") or len(cells) < 5 or not re.fullmatch(r"\d{4}-\d\d-\d\d", cells[4]):
+            continue
+        try:
+            due = date.fromisoformat(cells[4])
+        except ValueError:
+            continue
+        if today - due > timedelta(days=1):
+            out.append(f"Cadence overdue: {cells[0]} / {cells[1]} (due {cells[4]})")
+    return out
+
+
 SYNC_EVENT = re.compile(r"^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\] SYNC (START|RESULT: (\w+)(.*))$")
 
 
@@ -507,7 +535,7 @@ def main(argv=None, state=STATE):
             add(2, f"Autarch drive has {free / 1024 ** 3:.1f} GiB free (floor 10 GiB)")
     except OSError:
         add(3, "Could not check free disk space on the Autarch drive")
-    for message in watchlist_warnings():
+    for message in [*watchlist_warnings(), *cadence_warnings()]:
         add(3, message)
     mirror_warning = public_sync_warning(state / "public_sync.log", now)
     if mirror_warning:

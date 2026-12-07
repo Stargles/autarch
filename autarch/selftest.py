@@ -25,7 +25,7 @@ import tempfile
 import textwrap
 import traceback
 from contextlib import nullcontext, redirect_stdout
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -1013,7 +1013,352 @@ def check_public_sync(tmp: Path) -> None:
     log.write_text("[2026-12-07T01:00:00Z] SYNC START\n", encoding="utf-8")
     assert "did not finish" in (health.public_sync_warning(log, now) or "")
     assert health.public_sync_warning(tmp / "no-such-log", now) is None
+    # Overdue production-cadence rows (ops/WATCHLIST.md "Production cadence" table): more than 1 day past is a warning.
+    (tmp / "ops").mkdir(exist_ok=True)
+    (tmp / "ops" / "WATCHLIST.md").write_text(
+        "## 0. Production cadence\n\n"
+        "| Venture | Stream | Cadence | Last shipped | Next due | How |\n|---|---|---|---|---|---|\n"
+        "| Alpha | old stream | daily | 2026-12-01 | 2026-12-05 | x |\n"
+        "| Beta | new stream | daily | 2026-12-07 | 2026-12-09 | x |\n"
+        "| Gamma | held | hold | - | - | x |\n"
+        "| Delta | yesterday | daily | 2026-12-05 | 2026-12-06 | x |\n\n"
+        "## 1. Live assets\n\n| A | B | C | D | E |\n|---|---|---|---|---|\n| old | row | x | y | 2020-01-01 |\n",
+        encoding="utf-8")
+    got = health.cadence_warnings(tmp, datetime(2026, 12, 7, 17, 0, tzinfo=timezone.utc).timestamp())
+    assert got == ["Cadence overdue: Alpha / old stream (due 2026-12-05)"], got
 
+
+# ------------------------------------------------------------------------------------------------------------
+# Windows console guard. On 2026-12-07 a post-commit sync was started with DETACHED_PROCESS (no console), so each
+# console program it ran (git, python) got a brand-new console, and each of those opened a Windows Terminal tab:
+# ~575 tabs, frozen screen. Rules, checked here: (1) DETACHED_PROCESS only where listed; (2) every subprocess call
+# passes creationflags=...CREATE_NO_WINDOW; (3) a real hook-launched sync opens no new console windows.
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+DETACHED = "DETACHED_" + "PROCESS"          # split so this file does not match its own search
+
+# (file, enclosing function) -> why DETACHED_PROCESS is acceptable there
+DETACHED_ALLOWED = {
+    ("worker.py", "spawn_detached"): "WMI's Win32_ProcessStartup takes DETACHED_PROCESS but rejects CREATE_NO_WINDOW "
+                                     "(status 21); run_detached() calls nowindow.install() and every worker child "
+                                     "passes CREATE_NO_WINDOW (checked below)",
+}
+# (file, enclosing function) -> why a subprocess call without CREATE_NO_WINDOW is acceptable there
+NO_WINDOW_EXEMPT = {
+    ("worker.py", "spawn"): "WorkerRun.spawn forwards the caller's keywords; every caller is checked and passes the flag",
+    ("autarch_browser.py", "start"): "launches Edge, a GUI program: it never allocates a console",
+    ("selftest.py", "check_nowindow"): "Popen.__init__ is replaced by a recorder there: nothing is started",
+    ("check_attach.py", "<module>"): "manual diagnostic, run from a console that already exists (ops/ is not touched here)",
+}
+SUBPROCESS_CALLS = {"run", "Popen", "call", "check_call", "check_output"}
+
+
+def windowless_violations(files: dict) -> list:
+    """files: {path: source text}. Returns problems as strings."""
+    import ast
+    problems = []
+    for path, text in sorted(files.items()):
+        name = Path(path).name
+        if name.endswith(".ps1"):
+            if "Start-Process" in text and "-WindowStyle Hidden" not in text:
+                problems.append(f"{name}: Start-Process without -WindowStyle Hidden")
+            continue
+        try:
+            tree = ast.parse(text)
+        except SyntaxError as e:
+            problems.append(f"{name}: does not parse ({e.msg})")
+            continue
+        stack = []
+
+        def here():
+            return stack[-1] if stack else "<module>"
+
+        def flag(node, what):
+            problems.append(f"{name}:{node.lineno} ({here()}): {what}")
+
+        class Visitor(ast.NodeVisitor):
+            def visit_FunctionDef(self, node):
+                stack.append(node.name)
+                self.generic_visit(node)
+                stack.pop()
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_Name(self, node):
+                if node.id == DETACHED and (name, here()) not in DETACHED_ALLOWED:
+                    flag(node, f"{DETACHED} is not on the allow-list")
+
+            def visit_Attribute(self, node):
+                if node.attr == DETACHED and (name, here()) not in DETACHED_ALLOWED:
+                    flag(node, f"{DETACHED} is not on the allow-list")
+                self.generic_visit(node)
+
+            def visit_Import(self, node):
+                if any(a.name == "subprocess" and a.asname for a in node.names):
+                    flag(node, "import subprocess as ... hides calls from this check")
+
+            def visit_ImportFrom(self, node):
+                if node.module == "subprocess":
+                    flag(node, "from subprocess import ... hides calls from this check")
+
+            def visit_Call(self, node):
+                fn = node.func
+                if (isinstance(fn, ast.Name) and fn.id == "getattr" and len(node.args) > 1
+                        and isinstance(node.args[1], ast.Constant) and node.args[1].value == DETACHED
+                        and (name, here()) not in DETACHED_ALLOWED):
+                    flag(node, f"{DETACHED} is not on the allow-list")
+                kind = None
+                if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                    if fn.value.id == "subprocess" and fn.attr in SUBPROCESS_CALLS:
+                        kind = "subprocess." + fn.attr
+                    elif fn.value.id == "os" and (fn.attr in ("system", "startfile", "popen") or fn.attr.startswith(("spawn", "exec"))):
+                        kind = "os." + fn.attr
+                if isinstance(fn, ast.Attribute) and fn.attr in ("spawn", "create_subprocess_exec", "create_subprocess_shell"):
+                    kind = kind or fn.attr
+                if isinstance(fn, ast.Name) and fn.id in ("Popen", "_Popen"):
+                    kind = fn.id
+                if kind and (name, here()) not in NO_WINDOW_EXEMPT:
+                    flags = [k.value for k in node.keywords if k.arg == "creationflags"]
+                    if kind.startswith("os."):
+                        flag(node, f"{kind}(...) cannot hide its console; use subprocess with CREATE_NO_WINDOW")
+                    elif not flags or "NO_WINDOW" not in ast.unparse(flags[0]):
+                        flag(node, f"{kind}(...) without creationflags=CREATE_NO_WINDOW")
+                self.generic_visit(node)
+
+        Visitor().visit(tree)
+    return problems
+
+
+def check_windowless_guard(tmp: Path) -> None:
+    sources = [*HERE.glob("*.py"), *HERE.glob("*.pyw"), *(ROOT / "ops" / "browser").glob("*.py"), *ROOT.glob("*.ps1")]
+    files = {str(p): p.read_text(encoding="utf-8", errors="replace") for p in sources}
+    assert len(files) >= 10, f"the window guard found only {len(files)} files"
+    problems = windowless_violations(files)
+    assert not problems, "console-window guard:\n  " + "\n  ".join(problems)
+    # The checker itself must catch each bad shape.
+    bad = {
+        "a.py": "import subprocess\nsubprocess.run(['git'])\n",
+        "b.py": "import subprocess\nsubprocess.Popen(['x'], creationflags=0)\n",
+        "c.py": "import subprocess\nF = subprocess." + DETACHED + "\n",
+        "d.py": "import os\nos.system('x')\n",
+        "e.py": "import subprocess\nF = getattr(subprocess, '" + DETACHED + "', 0)\n",
+        "f.py": "from subprocess import run\n",
+        "g.ps1": "Start-Process python\n",
+        "h.py": "import subprocess\nrun.spawn(['x'])\n",
+    }
+    assert len(windowless_violations(bad)) == len(bad), windowless_violations(bad)
+    good = {"a.py": "import subprocess\nsubprocess.run(['git'], creationflags=subprocess.CREATE_NO_WINDOW)\n"
+                    "subprocess.Popen(['x'], creationflags=NO_WINDOW | NEW_GROUP)\n",
+            "b.ps1": "Start-Process x -WindowStyle Hidden\n"}
+    assert windowless_violations(good) == [], windowless_violations(good)
+
+
+def check_nowindow(tmp: Path) -> None:
+    """nowindow.install() adds CREATE_NO_WINDOW to a Popen that asks for no flags, and leaves detached ones alone."""
+    import nowindow
+    seen = []
+
+    def record(self, *args, **kwargs):
+        seen.append(kwargs.get("creationflags"))
+
+    with patch.object(subprocess.Popen, "__init__", record), patch.object(nowindow, "_installed", False):
+        assert nowindow.install() == (sys.platform == "win32")
+        if sys.platform == "win32":
+            subprocess.Popen(["x"])
+            subprocess.Popen(["x"], creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+            subprocess.Popen(["x"], creationflags=0x00000008)
+            assert seen == [NO_WINDOW, NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP, 0x00000008], seen
+
+
+def check_sync_safety(tmp: Path) -> None:
+    """public_sync.py: one sync at a time, one per 2 minutes, a child-process cap, hidden consoles."""
+    import public_sync as ps
+    import time as _time
+    state = tmp / "sync-safety"
+    state.mkdir()
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP
+    with patch.object(ps, "STATE", state), patch.object(ps, "LOCK", state / "l.lock"), \
+            patch.object(ps, "LAST", state / "l.last"), patch.object(ps, "LOG", state / "l.log"), \
+            patch.object(ps, "print", create=True):
+        # lock: the second holder fails at once; a stale lock (crashed run) is taken over
+        with ps.Lock():
+            try:
+                with ps.Lock():
+                    raise AssertionError("a second sync got the lock")
+            except ps.Busy:
+                pass
+            assert ps.main(["--dry-run"]) == 0 and "SYNC SKIPPED: another sync is running" in ps.LOG.read_text(encoding="utf-8")
+        assert not ps.LOCK.exists()
+        ps.LOCK.write_text("1 1", encoding="utf-8")
+        old = _time.time() - 4000
+        os.utime(ps.LOCK, (old, old))
+        with ps.Lock():
+            pass
+        # coalescing: a sync that starts within 2 minutes of the last one is skipped, --force and --dry-run are not
+        assert ps.coalesced() is None
+        ps.LAST.write_text(str(int(_time.time())), encoding="utf-8")
+        assert 0 < ps.coalesced() <= 120
+        ps.LAST.write_text(str(int(_time.time()) - 200), encoding="utf-8")
+        assert ps.coalesced() is None
+        ps.LAST.write_text(str(int(_time.time())), encoding="utf-8")
+        ran = []
+        with patch.object(ps, "sync", side_effect=lambda a: ran.append(1) or 0):
+            assert ps.main(["--push", "--from-head"]) == 0 and not ran
+            assert "SYNC SKIPPED: the last sync started" in ps.LOG.read_text(encoding="utf-8")
+            assert ps.main(["--push", "--force"]) == 0 and ran == [1]
+            assert "SYNC RESULT: ok" in ps.LOG.read_text(encoding="utf-8")
+            # a background run that has no console (DETACHED_PROCESS) refuses before running anything
+            ps.LAST.unlink()
+            with patch.object(ps, "has_console", return_value=False):
+                assert ps.main(["--hook-child"]) == ps.EXIT_SETUP and ran == [1]
+    # child-process cap and flags: every call gets CREATE_NO_WINDOW, the call after the cap aborts the sync
+    calls = []
+    with patch.object(ps.subprocess, "run", side_effect=lambda *a, **k: calls.append(k) or Mock(returncode=0)), \
+            patch.object(ps, "MAX_PROCS", 3), patch.object(ps, "_procs", 0):
+        for _ in range(3):
+            ps.run_proc(["git", "status"])
+        try:
+            ps.run_proc(["git", "status"])
+            raise AssertionError("the child-process cap did not stop the sync")
+        except ps.SyncError as e:
+            assert "child processes" in str(e)
+        assert len(calls) == 3 and all(k["creationflags"] & NO_WINDOW for k in calls), calls
+    # the background launch: hidden console + own process group, never detached
+    with patch.object(ps, "STATE", state), patch.object(ps.subprocess, "Popen") as popen:
+        ps.launch_sync()
+        got = popen.call_args.kwargs["creationflags"]
+        assert got & NO_WINDOW and got & flags and not got & 0x00000008, got
+        assert "--hook-child" in popen.call_args.args[0]
+
+
+CONSOLE_HOSTS = ("openconsole.exe", "windowsterminal.exe")
+
+
+def console_hosts() -> dict:
+    """{pid: name} of OpenConsole.exe / WindowsTerminal.exe right now. A ToolHelp snapshot: starts no process."""
+    import ctypes
+    from ctypes import wintypes as W
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", W.DWORD), ("cntUsage", W.DWORD), ("th32ProcessID", W.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", W.DWORD), ("cntThreads", W.DWORD),
+                    ("th32ParentProcessID", W.DWORD), ("pcPriClassBase", W.LONG), ("dwFlags", W.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype = W.HANDLE
+    k.CreateToolhelp32Snapshot.argtypes = [W.DWORD, W.DWORD]
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [W.HANDLE, ctypes.POINTER(Entry)]
+    k.CloseHandle.argtypes = [W.HANDLE]
+    snap = k.CreateToolhelp32Snapshot(0x2, 0)   # TH32CS_SNAPPROCESS
+    out = {}
+    try:
+        entry = Entry()
+        entry.dwSize = ctypes.sizeof(Entry)
+        ok = k.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if entry.szExeFile.lower() in CONSOLE_HOSTS:
+                out[entry.th32ProcessID] = entry.szExeFile
+            ok = k.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k.CloseHandle(snap)
+    return out
+
+
+def rmtree_force(path: Path) -> None:
+    def unlock(func, p, *_):
+        os.chmod(p, 0o700)
+        func(p)
+    for _ in range(5):
+        shutil.rmtree(path, onexc=unlock) if sys.version_info >= (3, 12) else shutil.rmtree(path, onerror=unlock)
+        if not path.exists():
+            return
+        import time as _time
+        _time.sleep(0.5)
+
+
+def check_no_new_consoles(tmp: Path) -> None:
+    """Run public_sync.py in a throwaway repo through the real hook path (git commit -> post-commit hook ->
+    background child) and require that no OpenConsole.exe / WindowsTerminal.exe appears while it runs.
+    Local only: a bare file:// remote, no credentials, no prompts. At most one repo, two commits, ~20 child processes."""
+    import time as _time
+    if sys.platform != "win32" or os.environ.get("AUTARCH_SELFTEST_SKIP_CONSOLE_PROBE"):
+        return   # the mirror self-test inside a sync: the sync itself is the probe
+    base = tmp / "console-probe"
+    work, mirror, remote = base / "work", base / "mirror", base / "remote.git"
+    (work / "autarch").mkdir(parents=True)
+    (work / "secrets").mkdir()
+    for name in ("public_sync.py", "nowindow.py"):
+        shutil.copy2(HERE / name, work / "autarch" / name)
+    stub = work / "autarch" / "selftest.py"
+    stub.write_text('print("SELFTEST PASSED")\n', encoding="utf-8")
+    (work / "autarch" / "config.json").write_text(json.dumps({"public_mirror": {
+        "path": str(mirror), "remote": remote.as_uri(), "branch": "main", "author_name": "Probe",
+        "author_email": "probe@example.invalid"}}), encoding="utf-8")
+    (work / "secrets" / "public-scrub.json").write_text(json.dumps({"replacements": [], "deny": ["zzz-not-present"]}),
+                                                        encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="1",
+               GIT_CONFIG_KEY_0="credential.helper", GIT_CONFIG_VALUE_0="")
+
+    def git(*args, cwd=work):
+        r = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=60,
+                           creationflags=NO_WINDOW)
+        assert r.returncode == 0, f"git {args[0]} failed: {r.stderr.strip()[:200]}"
+        return r.stdout
+
+    log = work / "autarch" / "state" / "public_sync.log"
+    lock = work / "autarch" / "state" / "public_sync.lock"
+    seen = {}
+    try:
+        git("init", "-q", "-b", "main")
+        git("init", "-q", "--bare", str(remote), cwd=base)
+        git("config", "credential.helper", "")
+        hook = work / ".git" / "hooks" / "post-commit"
+        hook.write_bytes(('#!/bin/sh\ncd "$(git rev-parse --show-toplevel)" || exit 0\n'
+                          f'"{Path(sys.executable).as_posix()}" autarch/public_sync.py --hook >/dev/null 2>&1 </dev/null\n'
+                          'exit 0\n').encode())
+        git("add", "autarch/public_sync.py", "autarch/nowindow.py", "autarch/selftest.py")
+        baseline = console_hosts()
+
+        def watch(until, seconds):
+            end = _time.time() + seconds
+            while _time.time() < end:
+                seen.update({p: n for p, n in console_hosts().items() if p not in baseline})
+                if until():
+                    return True
+                _time.sleep(0.05)
+            return False
+
+        def tail():
+            return log.read_text(encoding="utf-8", errors="replace")[-600:] if log.exists() else "(no log)"
+
+        def commit(message):
+            git("-c", "user.name=Probe", "-c", "user.email=probe@example.invalid", "-c", "commit.gpgsign=false",
+                "commit", "-q", "-m", message)
+
+        def settled():
+            return log.exists() and "SYNC RESULT" in tail() and not lock.exists()
+
+        commit("probe 1")
+        assert watch(settled, 120), "the hook-launched sync did not finish: " + tail()
+        text = log.read_text(encoding="utf-8", errors="replace")
+        assert "starting a background sync" in text and "SYNC RESULT: ok" in text, text[-600:]
+        assert git("--git-dir", str(remote), "rev-parse", "--verify", "refs/heads/main").strip(), "nothing was pushed"
+        # a second commit right away: the new background run must exit at once (coalesced), still opening nothing
+        stub.write_text('print("SELFTEST PASSED")\n# second\n', encoding="utf-8")
+        git("add", "autarch/selftest.py")
+        commit("probe 2")
+        assert watch(lambda: "SYNC SKIPPED" in tail() and not lock.exists(), 60), "second run was not skipped: " + tail()
+        watch(lambda: False, 1.0)
+        assert not seen, f"{len(seen)} console window process(es) appeared: {sorted(seen.values())}"
+    finally:
+        try:   # a child that outlived the test (only after a failure) is ended by PID from its lock, never by name
+            pid = int(lock.read_text(encoding="utf-8").split()[0])
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=NO_WINDOW)
+        except (OSError, ValueError, IndexError):
+            pass
+        rmtree_force(base)
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -1029,7 +1374,7 @@ def main() -> int:
         problems.append("health process test did not exclude desktop Codex or preserve fallback")
     if args.require_clean:
         status = subprocess.run(["git", "status", "--porcelain", "--", "autarch", "start.ps1"], cwd=ROOT,
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, creationflags=NO_WINDOW)
         if status.returncode != 0 or status.stdout.strip():
             problems.append("could not verify clean committed code:\n" + (status.stdout or status.stderr).strip())
     if not problems:
@@ -1044,13 +1389,17 @@ def main() -> int:
             check_claude_api(tmp)
             check_worker_stop(tmp)
             check_public_sync(tmp)
+            check_windowless_guard(tmp)
+            check_nowindow(tmp)
+            check_sync_safety(tmp)
+            check_no_new_consoles(tmp)
             check_principal_api(tmp)
             shutil.copytree(HERE, tmp / "autarch", ignore=shutil.ignore_patterns("state", "__pycache__"))
             (tmp / "fake_claude.py").write_text(FAKE_CLAUDE, encoding="utf-8")
             (tmp / "driver.py").write_text(DRIVER, encoding="utf-8")
             r = subprocess.run([sys.executable, "-B", "-X", "utf8", str(tmp / "driver.py"), str(tmp), str(tmp / "fake_claude.py")],
                                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=200, env=dict(os.environ, PYTHONUNBUFFERED="1"))
+                               timeout=200, env=dict(os.environ, PYTHONUNBUFFERED="1"), creationflags=NO_WINDOW)
             if r.returncode != 0:
                 reason = r.stderr.strip().splitlines()[-1:] or [f"driver exited with code {r.returncode}"]
                 problems.append("offline runner test failed: " + reason[0] + "\n" + r.stdout.strip()[-900:])

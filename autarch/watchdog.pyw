@@ -54,10 +54,10 @@ def start_runner() -> int:
     args = [python_exe(), "-u", str(HERE / "run.py")]
     with ((STATE / "runner.out.log").open("a", encoding="utf-8") as out,
           (STATE / "runner.err.log").open("a", encoding="utf-8") as err):
-        for flags in (NO_WINDOW | NEW_GROUP | BREAKAWAY, NO_WINDOW | NEW_GROUP):
+        for extra in (NEW_GROUP | BREAKAWAY, NEW_GROUP):
             try:
                 return subprocess.Popen(args, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                        creationflags=flags).pid
+                                        creationflags=NO_WINDOW | extra).pid
             except OSError:
                 continue  # this job may not allow breakaway
     raise RuntimeError("could not start the runner")
@@ -116,11 +116,13 @@ Register-ScheduledTask -TaskName '{TASK}' -Action $a -Trigger @($t1, $t2) -Princ
 (Get-ScheduledTask -TaskName '{TASK}').State
 """
     r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, creationflags=NO_WINDOW)
     print((r.stdout + r.stderr).strip())
 
 
 if __name__ == "__main__":
+    import nowindow
+    nowindow.install()   # pythonw has no console: every child it starts must get a hidden one
     if "--install" in sys.argv:
         install()
     else:

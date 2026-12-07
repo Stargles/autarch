@@ -13,6 +13,9 @@ import tkinter as tk
 from pathlib import Path
 
 from clock import localize_log
+import nowindow
+
+nowindow.install()   # this window has no console: every child it starts must get a hidden one
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "autarch" / "state"

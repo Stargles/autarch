@@ -40,6 +40,9 @@ import remind  # noqa: E402
 from clock import eastern_instants, eastern_local, fmt_local, localize_log  # noqa: E402
 from state_io import atomic_write  # noqa: E402
 
+# Every child process is started with a hidden console (never a visible one, and never none: see nowindow.py).
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 STATE = HERE / "state"
 LOGS = ROOT / "logs" / "principal"
 STOP = ROOT / "STOP"
@@ -120,7 +123,6 @@ def kill_stale_principals(why: str, keep: int | None = None) -> int:
 
     principals, _ = procs.scan(HERE, "principal")
     stale = {}
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     for pid, proc in principals.items():
         if pid == keep:
             continue
@@ -129,7 +131,7 @@ def kill_stale_principals(why: str, keep: int | None = None) -> int:
             continue
         log(f"stale principal pid={pid} found ({why}); terminating its process tree")
         stale[pid] = proc
-        subprocess.run(["taskkill", "/PID", str(pid), "/T"], capture_output=True, creationflags=flags)
+        subprocess.run(["taskkill", "/PID", str(pid), "/T"], capture_output=True, creationflags=NO_WINDOW)
     deadline = time.monotonic() + 5
     while stale and time.monotonic() < deadline and any(procs.alive(pid) is True for pid in stale):
         time.sleep(1)
@@ -138,7 +140,7 @@ def kill_stale_principals(why: str, keep: int | None = None) -> int:
         for pid, proc in stale.items():
             if remaining.get(pid) == proc and orphan(proc):
                 log(f"stale principal pid={pid} ignored the polite request; force-killing its tree")
-                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=flags)
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=NO_WINDOW)
     return len(stale)
 
 
@@ -223,7 +225,7 @@ class Principal:
         self.proc = subprocess.Popen(
             args, cwd=ROOT, env=principal_env(key), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            creationflags=NO_WINDOW)
         self.session_id = resume
         self.events: queue.Queue = queue.Queue()
         self.raw = (LOGS / f"{time.strftime('%Y%m%dT%H%M%S')}-{self.proc.pid}.jsonl").open("a", encoding="utf-8")
@@ -290,7 +292,7 @@ class Principal:
             # Graceful stdin close was ignored: kill the whole tree (/T) so tool subprocesses die too, never
             # just the top process (an orphaned `claude -p` kept working after the 20:01Z restart).
             subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"], capture_output=True,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                           creationflags=NO_WINDOW)
             try:
                 self.proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
@@ -1025,9 +1027,10 @@ class Runner:
             return
         self.good_recorded = True
         try:
-            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True,
+                          creationflags=NO_WINDOW).stdout.strip()
             dirty = subprocess.run(["git", "status", "--porcelain", "--", "autarch"], cwd=ROOT,
-                                   capture_output=True, text=True).stdout.strip()
+                                   capture_output=True, text=True, creationflags=NO_WINDOW).stdout.strip()
         except Exception as e:
             log(f"could not record last good version: {e}")
             return
@@ -1072,7 +1075,7 @@ class Runner:
         why = RESTART.read_text(encoding="utf-8").strip()[:200]
         RESTART.unlink(missing_ok=True)
         check = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "autarch" / "selftest.py"), "--require-clean"], cwd=ROOT,
-                               capture_output=True, text=True, timeout=300)
+                               capture_output=True, text=True, timeout=300, creationflags=NO_WINDOW)
         if check.returncode != 0:
             out = (check.stdout + check.stderr).strip()[-1500:]
             log(f"restart refused: selftest failed: {out[:300]!r}")
@@ -1097,7 +1100,8 @@ class Runner:
             good = read_json(LAST_GOOD, {}).get("commit")
             if good:
                 log(f"new runner did not come up; rolling runner code back to {good}")
-                subprocess.run(["git", "checkout", good, "--", "autarch"], cwd=ROOT, capture_output=True)
+                subprocess.run(["git", "checkout", good, "--", "autarch"], cwd=ROOT, capture_output=True,
+                               creationflags=NO_WINDOW)
                 notify("chat", f"\u26a0\ufe0f A self-update of Autarch's runner failed to start, so its code was rolled back "
                                f"to the last working version ({good[:8]}). The failed change is still in git history.")
                 release_lock()  # older rollback code expects the predecessor to release the lock
@@ -1108,12 +1112,12 @@ class Runner:
         """Start a new runner and wait until it reports in; kill it if it never does."""
         args = [sys.executable, "-u", str(HERE / "run.py")]
         env = dict(os.environ, **{RESTART_FROM: str(os.getpid())})
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
             with ((STATE / "runner.out.log").open("a", encoding="utf-8") as out,
                   (STATE / "runner.err.log").open("a", encoding="utf-8") as err):
                 child = subprocess.Popen(args, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=out,
-                                         stderr=err, creationflags=flags)
+                                         stderr=err,
+                                         creationflags=NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         except OSError as e:
             log(f"could not launch restart successor ({type(e).__name__})")
             return False
@@ -1129,7 +1133,7 @@ class Runner:
             time.sleep(3)
         # Only clean up the process we spawned, never an arbitrary PID from the lock.
         if child.poll() is None:
-            subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"], capture_output=True, creationflags=flags)
+            subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"], capture_output=True, creationflags=NO_WINDOW)
             child.wait(timeout=10)
         return False
 

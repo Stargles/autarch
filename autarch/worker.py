@@ -68,6 +68,7 @@ sys.path.insert(0, str(HERE))
 import discord  # noqa: E402
 import claude_api  # noqa: E402
 import feed  # noqa: E402
+import nowindow  # noqa: E402
 from clock import fmt_local  # noqa: E402
 from state_io import atomic_write  # noqa: E402
 
@@ -659,7 +660,10 @@ class WorkerRun:
 
 
 # WMI is the creator, so Windows tree kills and the principal's console/job do not
-# own this process. DETACHED_PROCESS also avoids a console window. Preserve the
+# own this process. Win32_ProcessStartup accepts DETACHED_PROCESS but not CREATE_NO_WINDOW (WMI status 21), so
+# the worker itself has NO console, and every console program it starts would get a new visible console (a
+# Windows Terminal tab on Windows 11). Hence run_detached() calls nowindow.install() first, and every child the
+# worker starts passes creationflags=CREATE_NO_WINDOW (selftest.py checks that). Preserve the
 # caller's environment via PowerShell stdin, never its arguments or a disk file.
 WMI_CREATE = r"""
 $ErrorActionPreference = 'Stop'
@@ -836,6 +840,7 @@ def stop_worker(target: str, *, estimate: Decimal | None = None, message: str = 
 
 
 def run_detached(run_id: str) -> int:
+    nowindow.install()  # this process has no console: any child started without CREATE_NO_WINDOW would open one
     request = request_path(run_id)
     a = argparse.Namespace(**json.loads(request.read_text(encoding="utf-8")))
     request.unlink()

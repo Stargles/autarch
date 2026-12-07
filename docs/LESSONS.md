@@ -42,3 +42,15 @@ The full record is on a private git branch (not part of this public copy).
 - **Autarch's browser (Dec 7).** Reddit blocks headless Edge ("blocked by network security"); run real sites visible
   (now the default). Leftover tabs made CDP attach slow and then time out at ~30 open pages; `page()` now trims them,
   and `autarch_browser.py tabs` / `close-others` exist. Workers should still close what they open.
+
+## Dec 7, 2026: a background sync flooded Kevin's screen with ~575 terminal tabs
+- A post-commit hook started `public_sync.py` with DETACHED_PROCESS. A process without a console gives every console
+  program it runs (git, python) a NEW console, and on Windows 11 each one opens as a Windows Terminal tab. ~40 git calls
+  per sync plus a worker's repeated hook tests froze Kevin's screen; he called it "accidentally created malware".
+- Rules: anything Autarch runs in the background uses CREATE_NO_WINDOW (never bare DETACHED_PROCESS) for itself and
+  every child; selftest checks it. Anything that runs automatically (hooks, schedulers) gets a lock, a rate limit and a
+  cap on processes, and is proven on a real trigger in a harmless way BEFORE it is switched on.
+- When Kevin reports something odd on his screen, look at what processes were created in the last minutes
+  (`Get-CimInstance Win32_Process` grouped by name and parent) before guessing; the first guess (browser tabs) was wrong.
+
+- Watch for: any automatic process must be proven harmless on a real trigger before it is left on.
