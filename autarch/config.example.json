@@ -1,0 +1,75 @@
+{
+  "principal": {
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "autocompact_tokens": 400000,
+    "handoff_context_tokens": 600000,
+    "idle_continue_limit": 3,
+    "default_sleep_minutes": 60,
+    "usage_limit_backoff_minutes": 30,
+    "chrome": false
+  },
+  "codex": {
+    "stop_at_used_percent": 100
+  },
+  "zen": {
+    "default": "tinsel-alpha-free",
+    "free_models": [
+      "tinsel-alpha-free",
+      "subq-savant-1.4-free",
+      "deepseek-v4.1-flash-free",
+      "mimo-v2.6-flash-free",
+      "hy4-flash-free",
+      "seaglass-alpha-free",
+      "nemotron-3.5-super-vl-free",
+      "nemotron-3.5-lightning-free",
+      "iceman-free",
+      "flint-40b-free",
+      "big-pickle"
+    ]
+  },
+  "claude_api": {
+    "_comment": "List prices from https://platform.claude.com/docs/en/about-claude/pricing (global inference). Set free_only_confirmed only for a key from the linked Max Console organization with no payment method, purchased balance, auto-reload or invoicing. Recheck before changing keys or billing; match cycle_day to the renewal day.",
+    "free_only_confirmed": false,
+    "cycle_day": 4,
+    "stop_at_usd": 97,
+    "principal_api_from": "2026-12-09T22:00:00Z",
+    "principal_reserve_usd": 3,
+    "per_run_max_usd": 8,
+    "default": "sonnet",
+    "models": {
+      "sonnet": "claude-sonnet-5-5",
+      "haiku": "claude-haiku-5-5",
+      "opus": "claude-opus-5-5"
+    },
+    "prices_per_mtok": {
+      "claude-sonnet-5-5": {"input": 2, "output": 10, "cache_read": 0.10, "cache_write_5m": 2.50, "cache_write_1h": 4},
+      "claude-haiku-5-5": {
+        "input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.20,
+        "long_context": {"input": 0.50, "output": 2.50, "cache_read": 0.05, "cache_write_5m": 0.625, "cache_write_1h": 1}
+      },
+      "claude-opus-5-5": {"input": 4, "output": 20, "cache_read": 0.20, "cache_write_5m": 5, "cache_write_1h": 8}
+    }
+  },
+  "discord": {
+    "owner_ids": [
+      "<OWNER_DISCORD_USER_ID>"
+    ],
+    "channels": {
+      "chat": "<CHAT_CHANNEL_ID>",
+      "log": "<LOG_CHANNEL_ID>",
+      "commands": "<COMMANDS_CHANNEL_ID>",
+      "approvals": "<APPROVALS_FORUM_CHANNEL_ID>",
+      "workflows": "<WORKFLOWS_FORUM_CHANNEL_ID>"
+    },
+    "poll_seconds": 20
+  },
+  "public_mirror": {
+    "_comment": "Optional: scripted public mirror (autarch/public_sync.py). Leave path empty to use ../autarch-public.",
+    "path": "",
+    "remote": "",
+    "branch": "main",
+    "author_name": "",
+    "author_email": ""
+  }
+}

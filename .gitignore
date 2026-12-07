@@ -1,0 +1,25 @@
+# Credentials and local secrets. Never commit.
+secrets/
+.env
+*.credentials.json
+*.pem
+*.key
+
+# Your own config (the example is tracked)
+autarch/config.json
+
+# Runtime data, logs, scratch
+autarch/state/
+logs/
+STOP
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Live business data that the running system creates (private, not part of the code)
+STATE.md
+journal/
+ventures/
+legacy/
+ops/accounts.md
+ops/WATCHLIST.md

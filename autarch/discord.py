@@ -1,0 +1,223 @@
+"""Minimal Discord REST client for Autarch (no gateway, no dependencies).
+
+The bot token and channel ids live outside the repo in ~/.config/autarch/bridge.json
+(written by the old bridge setup). Channel roles used here:
+
+  chat       two-way conversation with the owner (#executive-chat); approval requests too
+  log        progress reports from the principal (#executive-log)
+  commands   the old #chat channel; the owner's /status lands here
+  approvals  forum channel: one post (thread) per decision or owner-only task
+"""
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Callable
+
+ROOT = Path(__file__).resolve().parent.parent
+SETTINGS = Path(os.environ.get("AUTARCH_BRIDGE_SETTINGS") or Path.home() / ".config" / "autarch" / "bridge.json")
+API = "https://discord.com/api/v10"
+MAX = 1900
+
+
+class DiscordError(RuntimeError):
+    pass
+
+
+def settings() -> dict:
+    raw = json.loads(SETTINGS.read_text(encoding="utf-8"))
+    config = ROOT / "autarch" / "config.json"
+    if not config.exists():   # fresh checkout: config.json is git-ignored
+        config = ROOT / "autarch" / "config.example.json"
+    cfg = json.loads(config.read_text(encoding="utf-8"))
+    return {
+        "token": raw["token"].strip(),
+        "channels": cfg["discord"]["channels"],
+        "owner_ids": cfg["discord"]["owner_ids"],
+    }
+
+
+def _req(method: str, path: str, token: str, body: dict | None = None,
+         *, data: bytes | None = None, content_type: str = "application/json") -> object:
+    if data is None and body is not None:
+        data = json.dumps(body).encode()
+    for attempt in range(5):
+        headers = {
+            "Authorization": f"Bot {token}",
+            "User-Agent": "DiscordBot (autarch, 2.0)",
+        }
+        if data is not None:
+            headers["Content-Type"] = content_type
+        req = urllib.request.Request(API + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                txt = r.read().decode()
+                return json.loads(txt) if txt else None
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                try:
+                    wait = float(json.loads(e.read().decode()).get("retry_after", 2))
+                except Exception:
+                    wait = 2.0
+                time.sleep(min(wait, 30) + 0.25)
+                continue
+            raise DiscordError(f"{method} {path}: HTTP {e.code} {e.read().decode()[:300]}") from e
+        except urllib.error.URLError as e:
+            if attempt == 4:
+                raise DiscordError(f"{method} {path}: {e}") from e
+            time.sleep(2 * (attempt + 1))
+    raise DiscordError(f"{method} {path}: rate limited")
+
+
+def _chunks(text: str) -> list[str]:
+    text = text.strip() or "(empty)"
+    out = []
+    while len(text) > MAX:
+        cut = text.rfind("\n", 0, MAX)
+        if cut < MAX // 2:
+            cut = MAX
+        out.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    out.append(text)
+    return out
+
+
+def post(role: str, text: str) -> list[str]:
+    s = settings()
+    channel = s["channels"][role]
+    ids = []
+    for part in _chunks(text):
+        msg = _req("POST", f"/channels/{channel}/messages", s["token"],
+                   {"content": part, "allowed_mentions": {"parse": []}})
+        ids.append(msg["id"])
+    return ids
+
+
+def active_forum_threads(forum_role: str) -> list[dict]:
+    s = settings()
+    forum = s["channels"][forum_role]
+    ch = _req("GET", f"/channels/{forum}", s["token"])
+    active = _req("GET", f"/guilds/{ch['guild_id']}/threads/active", s["token"])
+    return [t for t in active["threads"] if t.get("parent_id") == forum]
+
+
+def get_thread(thread_id: str) -> dict:
+    return _req("GET", f"/channels/{thread_id}", settings()["token"])
+
+
+def new_thread(forum_role: str, title: str, text: str,
+               *, on_create: Callable[[str], None] | None = None) -> tuple[str, list[str]]:
+    """Create a forum post. Returns (thread id, message ids)."""
+    s = settings()
+    parts = _chunks(text)
+    th = _req("POST", f"/channels/{s['channels'][forum_role]}/threads", s["token"],
+              {"name": title[:100], "message": {"content": parts[0], "allowed_mentions": {"parse": []}}})
+    if on_create:
+        on_create(th["id"])  # record ownership before attempting any follow-up messages
+    ids = [th["id"]]  # a forum post's starter message shares the thread id
+    for part in parts[1:]:
+        ids.append(_req("POST", f"/channels/{th['id']}/messages", s["token"],
+                        {"content": part, "allowed_mentions": {"parse": []}})["id"])
+    return th["id"], ids
+
+
+def post_to(channel_id: str, text: str, *, nonce: str | None = None) -> list[str]:
+    s = settings()
+    parts = _chunks(text)
+    if nonce is not None and len(parts) != 1:
+        raise ValueError("A message nonce requires a single message")
+    extra = {"nonce": nonce, "enforce_nonce": True} if nonce is not None else {}
+    return [_req("POST", f"/channels/{channel_id}/messages", s["token"],
+                 {"content": part, "allowed_mentions": {"parse": []}, **extra})["id"] for part in parts]
+
+
+def post_file(role_or_channel_id: str, text: str, path: str | Path) -> list[str]:
+    """Post a message with an attached file via multipart/form-data."""
+    if len(text) > MAX:
+        raise ValueError(f"Attachment message exceeds {MAX} characters")
+    s = settings()
+    channel = s["channels"].get(role_or_channel_id, role_or_channel_id)
+    file_path = Path(path)
+    file_bytes = file_path.read_bytes()
+    mime = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+    nonce = uuid.uuid4().hex
+    boundary = f"----AutarchForm{nonce}"
+    safe_name = "".join(c if c.isalnum() or c in "._-" else "_" for c in file_path.name)
+    payload = json.dumps({"content": text, "allowed_mentions": {"parse": []},
+                          "nonce": nonce[:24], "enforce_nonce": True,
+                          "attachments": [{"id": 0, "filename": safe_name}]}).encode("utf-8")
+    body = b"".join([
+        f"--{boundary}\r\n".encode("ascii"),
+        b'Content-Disposition: form-data; name="payload_json"\r\n',
+        b"Content-Type: application/json\r\n\r\n",
+        payload,
+        b"\r\n",
+        f"--{boundary}\r\n".encode("ascii"),
+        f'Content-Disposition: form-data; name="files[0]"; filename="{safe_name}"\r\n'.encode("utf-8"),
+        f"Content-Type: {mime}\r\n\r\n".encode("ascii"),
+        file_bytes,
+        f"\r\n--{boundary}--\r\n".encode("ascii"),
+    ])
+    msg = _req("POST", f"/channels/{channel}/messages", s["token"],
+               data=body, content_type=f"multipart/form-data; boundary={boundary}")
+    return [msg["id"]]
+
+
+def edit_message(channel_id: str, message_id: str, content: str) -> None:
+    s = settings()
+    _req("PATCH", f"/channels/{channel_id}/messages/{message_id}", s["token"],
+         {"content": content, "allowed_mentions": {"parse": []}})
+
+
+def edit_thread(thread_id: str, **fields) -> None:
+    """e.g. edit_thread(id, name="✅ ...", archived=True)"""
+    s = settings()
+    _req("PATCH", f"/channels/{thread_id}", s["token"], fields)
+
+
+def recent(role_or_id: str, limit: int = 50, after: str | None = None) -> list[dict]:
+    """Messages oldest-first."""
+    s = settings()
+    channel = s["channels"].get(role_or_id, role_or_id)
+    q = f"?limit={limit}" + (f"&after={after}" if after else "")
+    msgs = _req("GET", f"/channels/{channel}/messages{q}", s["token"]) or []
+    return sorted(msgs, key=lambda m: int(m["id"]))
+
+
+def owner_messages_since(cursor: dict, threads: dict[str, str] | None = None) -> tuple[list[dict], dict]:
+    """New owner-authored messages in every owner-facing channel since `cursor`.
+
+    cursor maps channel id -> last seen message id. A channel with no cursor starts
+    from its newest message (history is not replayed). `threads` maps extra channel ids
+    (open approval threads) to the label reported as the message's channel; a new
+    thread is read from its start."""
+    s = settings()
+    cursor = dict(cursor)
+    found = []
+    sources = [(s["channels"][r], r) for r in ("chat", "commands")] + list((threads or {}).items())
+    for ch, role in sources:
+        if ch not in cursor:
+            if ch in (threads or {}):
+                cursor[ch] = ch  # the starter message id equals the thread id
+            else:
+                latest = recent(ch, limit=1)
+                cursor[ch] = latest[-1]["id"] if latest else "0"
+                continue
+        msgs = recent(ch, limit=100, after=cursor[ch])
+        for m in msgs:
+            cursor[ch] = m["id"]
+            if m.get("author", {}).get("id") in s["owner_ids"] and (m.get("content") or m.get("attachments")):
+                found.append({
+                    "channel": role,
+                    "id": m["id"],
+                    "at": m["timestamp"],
+                    "text": m.get("content", ""),
+                    "attachments": [a.get("url") for a in m.get("attachments", [])],
+                })
+    return found, cursor

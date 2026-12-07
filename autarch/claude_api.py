@@ -1,0 +1,418 @@
+"""Shared local meter for free Claude Console credit."""
+from __future__ import annotations
+
+import calendar
+import json
+import msvcrt
+import os
+import re
+import sys
+from contextlib import contextmanager
+from datetime import date, datetime
+from decimal import Decimal, DecimalException
+from pathlib import Path
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parent.parent
+KEY_FILE = ROOT / "secrets" / "anthropic_api_key.txt"
+LEDGER = ROOT / "autarch" / "state" / "claude-api-ledger.jsonl"
+TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+MODEL_FIELDS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
+MODEL_CACHE_FIELDS = ("cacheCreationEphemeral5mInputTokens", "cacheCreationEphemeral1hInputTokens")
+PRICE_FIELDS = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h")
+STOPPED_STATUSES = {"stopped-measured", "stopped-unmetered", "stopped-estimated"}
+PRINCIPAL_SETTINGS = ROOT / "autarch" / "principal-settings.json"
+HEADLESS_TOOLS = ("Bash(*)", "PowerShell(*)", "Read", "Edit", "Write", "MultiEdit", "Glob", "Grep")
+PRINCIPAL_TOOLS = ("Agent", "Task", "Skill", "WebFetch", "WebSearch", "NotebookEdit")
+CREDIT_ERROR = re.compile(
+    r"(?:spend(?:ing)?|usage)\s*[-_ ]?limit|credit(?:s| balance)? (?:is )?(?:too low|exhausted|depleted)"
+    r"|(?:out of|insufficient|no remaining|not enough) (?:API )?credits|credit[_ -]exhausted"
+    r"|(?:reached|exceeded) (?:your |the |its )?(?:monthly )?spend"
+    r"|\b402\b|\bpayment[_ -]required\b|\bbilling[_ -]error\b|\b400\b.{0,200}\bbilling\b",
+    re.I,
+)
+
+
+class Refused(ValueError):
+    pass
+
+
+def money(value) -> Decimal:
+    try:
+        n = Decimal(str(value))
+    except (ValueError, DecimalException):
+        raise ValueError("invalid dollar amount") from None
+    if not n.is_finite() or n < 0:
+        raise ValueError("invalid dollar amount")
+    return n
+
+
+def limits(cfg: dict) -> tuple[int, Decimal, Decimal]:
+    if not isinstance(cfg, dict):
+        raise ValueError("invalid Claude API config")
+    day = cfg.get("cycle_day", 1)
+    stop = money(cfg.get("stop_at_usd", 97))
+    cap = money(cfg.get("per_run_max_usd", 8))
+    if type(day) is not int or not 1 <= day <= 31 or not 0 < cap <= stop <= 97:
+        raise ValueError("require cycle_day 1–31 and 0 < per_run_max_usd <= stop_at_usd <= 97")
+    return day, stop, cap
+
+
+def read_key() -> str:
+    try:
+        key = KEY_FILE.read_text(encoding="utf-8-sig").strip()
+    except FileNotFoundError:
+        raise Refused("Claude API key missing. Save the free-credit Console key in secrets/anthropic_api_key.txt.") from None
+    except (OSError, UnicodeError):
+        raise Refused("Claude API key file could not be read.") from None
+    if not key or any(c.isspace() for c in key) or "\x00" in key:
+        raise Refused("Claude API key file must contain one nonempty key.")
+    return key
+
+
+def cycle_start(day: int, today: date) -> date:
+    def in_month(year, month):
+        return date(year, month, min(day, calendar.monthrange(year, month)[1]))
+
+    start = in_month(today.year, today.month)
+    if today < start:
+        start = in_month(today.year, today.month - 1) if today.month > 1 else in_month(today.year - 1, 12)
+    return start
+
+
+@contextmanager
+def ledger_lock():
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    # Lock a separate, stable file. Windows releases this lock if a worker dies.
+    with LEDGER.with_suffix(".lock").open("a+b") as lock:
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        yield
+
+
+def append(row: dict) -> None:
+    # Caller holds ledger_lock. Never write diagnostic, prompt, or environment data.
+    with LEDGER.open("a", encoding="utf-8") as file:
+        file.write(json.dumps(row, separators=(",", ":")) + "\n")
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def totals(start: date, today: date) -> tuple[Decimal, Decimal, str]:
+    workers, principal, held, status = breakdown(start, today)
+    return workers + principal, held, status
+
+
+def ledger_rows():
+    """Read complete rows while holding ledger_lock."""
+    try:
+        contents = LEDGER.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    if contents and not contents.endswith("\n"):
+        raise ValueError("incomplete Claude API ledger row")
+    for line in contents.splitlines():
+        yield json.loads(line)
+
+
+def breakdown(start: date, today: date) -> tuple[Decimal, Decimal, Decimal, str]:
+    """Caller holds ledger_lock. A run spanning cycles counts in both, never neither."""
+    pending = {}
+    spent = Decimal(0)
+    principal = Decimal(0)
+    status = ""
+    seen = set()
+    for row in ledger_rows():
+        run_id, event = row["run"], row["event"]
+        at = date.fromisoformat(row["date"])
+        amount = money(row["usd"])
+        if event == "reserve" and run_id not in seen and amount > 0:
+            seen.add(run_id)
+            pending[run_id] = (at, amount)
+            continue
+        if event == "principal_turn" and row.get("source") == "principal" and run_id not in seen:
+            seen.add(run_id)
+            began = date.fromisoformat(row["began"])
+        elif event == "finish" and run_id in pending:
+            began, _ = pending.pop(run_id)
+        else:
+            raise ValueError("invalid Claude API ledger event")
+        if at < began:
+            raise ValueError("Claude API ledger dates out of order")
+        if began <= today and at >= start:
+            if event == "principal_turn":
+                principal += amount
+            else:
+                spent += amount
+        if start <= at <= today:
+            if row["status"] == "exhausted":
+                status = "credit exhausted until next cycle"
+            elif row["status"] == "uncertain":
+                status = status or "usage unverified until next cycle"
+            elif row["status"] not in {"measured", "cancelled"} and not (
+                    event == "finish" and row["status"] in STOPPED_STATUSES):
+                raise ValueError("invalid Claude API ledger status")
+    return spent, principal, sum((amount for _, amount in pending.values()), Decimal(0)), status
+
+
+def principal_block(cfg: dict, today: date) -> str:
+    """Return a safe reason to use the plan. Caller holds ledger_lock."""
+    day, stop, _ = limits(cfg)
+    reserve_usd = money(cfg.get("principal_reserve_usd", 3))
+    if reserve_usd >= stop:
+        raise ValueError("principal reserve must be below the stop limit")
+    spent, held, status = totals(cycle_start(day, today), today)
+    if status:
+        return status
+    if spent + held >= stop - reserve_usd:
+        return f"shared API credit reached the ${stop - reserve_usd:g} principal cutoff (including reservations)"
+    return ""
+
+
+METER_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError)
+
+
+def principal_key(cfg: dict, at: datetime, model: str, blocked_cycle: str | None) -> str | None:
+    try:
+        start = datetime.fromisoformat(cfg.get("principal_api_from", ""))
+        if at < start or cfg.get("free_only_confirmed") is not True:
+            return None
+        today = at.astimezone().date()
+        day, _, _ = limits(cfg)
+        if blocked_cycle == cycle_start(day, today).isoformat():
+            return None
+        rates(cfg["prices_per_mtok"][model])
+        with ledger_lock():
+            if not principal_block(cfg, today):
+                return read_key()
+    except METER_ERRORS:
+        pass  # Missing key, configuration, or meter must never enable API use.
+    return None
+
+
+class PrincipalUsage:
+    """Convert Claude Code's process-cumulative modelUsage and estimate to one turn."""
+
+    def __init__(self, resumed: bool = False):
+        self.models = {}
+        self.cost = Decimal(0)
+        self.restored = resumed
+
+    def turn(self, result: dict) -> dict:
+        models = result.get("modelUsage") or {}
+        estimate = money(result.get("total_cost_usd", 0))
+        cost = max(Decimal(0), estimate - self.cost)
+        self.cost = max(self.cost, estimate)
+        delta = result.get("model_usage_since_last_result")
+        restored, self.restored = self.restored, False
+        if delta is not None:
+            cost = Decimal(0)  # The delta carries its own costUSD. The session estimate can include plan turns.
+        elif restored:
+            # An older CLI or an early fatal result may omit the delta. On resume,
+            # never debit restored plan history as API usage.
+            self.models = models
+            return dict(result, modelUsage={}, total_cost_usd=0, usage_unverified=bool(models))
+        if delta is None and models:
+            delta = {}
+            for name, counts in models.items():
+                prior = self.models.get(name, {})
+                fields = (*MODEL_FIELDS, *MODEL_CACHE_FIELDS)
+                values = {field: counts[field] - prior.get(field, 0) for field in fields if field in counts}
+                if any(values.values()):
+                    delta[name] = values
+        if models:
+            self.models = models
+        return dict(result, modelUsage=delta or {}, total_cost_usd=cost,
+                    usage={} if models or delta is not None else result.get("usage", {}),
+                    measured_zero=delta == {} and cost == 0)
+
+
+def principal_result(cfg: dict, model: str, began: date, today: date, result: dict,
+                     exhausted: bool = False) -> str:
+    """Debit one API turn, then decide whether the next turn should use the plan."""
+    try:
+        pricing = cfg["prices_per_mtok"]
+        models = result.get("modelUsage") or {}
+        if result.get("measured_zero"):
+            cost, usage = Decimal(0), {}
+        elif models:
+            cost, usage = Decimal(0), {}
+            for name, tokens in models.items():
+                five, hour = (tokens.get(field) for field in MODEL_CACHE_FIELDS)
+                part, usage[name] = result_cost(
+                    {"modelUsage": {name: tokens}, "total_cost_usd": tokens.get("costUSD", 0),
+                     "usage": {"cache_creation": {"ephemeral_5m_input_tokens": five,
+                                                   "ephemeral_1h_input_tokens": hour}}}, name, pricing)
+                cost += part
+            cost = max(cost, money(result.get("total_cost_usd", 0)))
+        else:
+            cost, usage = result_cost(result, model, pricing)
+        status = "uncertain" if result.get("usage_unverified") else "measured"
+    except METER_ERRORS:
+        status, usage = "uncertain", None
+        try:
+            cost = money(result.get("total_cost_usd", 0))
+        except ValueError:
+            cost = Decimal(0)
+    if exhausted:
+        status = "exhausted"
+    with ledger_lock():
+        append({"event": "principal_turn", "source": "principal", "run": uuid4().hex,
+                "began": began.isoformat(), "date": today.isoformat(), "model": model,
+                "status": status, "usd": str(cost), "usage": usage})
+        return principal_block(cfg, today)
+
+
+def rates(table: dict) -> dict:
+    return {field: money(table[field]) for field in PRICE_FIELDS}
+
+
+def reserve(cfg: dict, run_id: str, model: str, today: date | None = None) -> tuple[Decimal, Decimal]:
+    day, stop, cap = limits(cfg)
+    table = cfg["prices_per_mtok"][model]
+    high = rates(table.get("long_context", table))
+    # The CLI checks its cap after a response. Reserve room for one full additional
+    # 1M-input/128K-output response at the highest applicable token rates.
+    cushion = max(high["input"], high["cache_read"], high["cache_write_5m"], high["cache_write_1h"])
+    cushion += high["output"] * Decimal("0.128")
+    rates(table)  # Validate both tiers before sending any traffic.
+    with ledger_lock():
+        today = today or date.today()
+        spent, reserved, status = totals(cycle_start(day, today), today)
+        if status:
+            raise Refused(f"Claude API {status}.")
+        if spent + reserved >= stop or spent + reserved + cap + cushion > stop:
+            raise Refused(f"Claude API cycle has ${spent:.2f} recorded and ${reserved:.2f} reserved. "
+                          f"No room for this run below the ${stop:g} stop limit.")
+        append({"event": "reserve", "run": run_id, "date": today.isoformat(), "model": model,
+                "usd": str(cap + cushion)})
+    return cap, cap + cushion
+
+
+def finish(run_id: str, model: str, status: str, cost: Decimal, usage: dict | None) -> None:
+    with ledger_lock():
+        append({"event": "finish", "run": run_id, "date": date.today().isoformat(), "model": model,
+                "status": status, "usd": str(cost), "usage": usage})
+
+
+def settle_stopped(run_id: str, metering: dict | None = None, *,
+                   estimate: Decimal | None = None) -> tuple[str, Decimal] | None:
+    """Release a stopped worker's hold once, without parking the pool. Caller has confirmed exit."""
+    with ledger_lock():
+        rows = [row for row in ledger_rows() if row["run"] == run_id]
+        if not rows:
+            return None  # Not a reserved API worker.
+        reservation = rows[0]
+        held = money(reservation["usd"])
+        began = date.fromisoformat(reservation["date"])
+        if reservation["event"] != "reserve" or held <= 0 or len(rows) > 2:
+            raise ValueError("invalid stopped worker reservation")
+        if len(rows) == 2:
+            if rows[1]["event"] != "finish":
+                raise ValueError("invalid stopped worker finish")
+            return rows[1]["status"], money(rows[1]["usd"])
+        if metering is not None:
+            status, cost, usage = "stopped-measured", money(metering["usd"]), metering["usage"]
+        elif estimate is not None:
+            status, cost, usage = "stopped-estimated", money(estimate), None
+        else:
+            status, cost, usage = "stopped-unmetered", held, None
+        today = date.today()
+        if today < began:
+            raise ValueError("Claude API ledger dates out of order")
+        append({"event": "finish", "run": run_id, "date": today.isoformat(), "model": reservation["model"],
+                "status": status, "usd": str(cost), "usage": usage})
+        return status, cost
+
+
+def reading(cfg: dict) -> str:
+    present = "yes" if KEY_FILE.is_file() else "no"
+    try:
+        day, stop, _ = limits(cfg)
+        with ledger_lock():
+            today = date.today()
+            start = cycle_start(day, today)
+            workers, principal, reserved, status = breakdown(start, today)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        return f"Claude API credit: meter unavailable (pool blocked), key present: {present}"
+    flags = [f"${reserved:.2f} reserved"] if reserved else []
+    if status:
+        flags.append(status)
+    if cfg.get("free_only_confirmed") is not True:
+        flags.append("free-only billing unconfirmed")
+    suffix = f" ({', '.join(flags)})" if flags else ""
+    return (f"Claude API credit: ${workers + principal:.2f} / ${stop:g} "
+            f"(principal ${principal:.2f}, workers ${workers:.2f}) since {start}, key present: {present}{suffix}")
+
+
+def result_cost(result: dict, model: str, pricing: dict) -> tuple[Decimal, dict]:
+    """Use whole-call counts when available, and never debit below the CLI estimate."""
+    usage = result.get("usage") or {}
+    models = result.get("modelUsage") or {}
+    if set(models) - {model}:
+        raise ValueError("unexpected billed model")
+    if model in models:
+        counts = {k: models[model].get(v, 0) for k, v in zip(TOKEN_FIELDS, MODEL_FIELDS)}
+        if not {"inputTokens", "outputTokens"} <= models[model].keys():
+            raise ValueError("missing model token totals")
+    else:
+        counts = {k: usage.get(k, 0) for k in TOKEN_FIELDS}
+        if not {"input_tokens", "output_tokens"} <= usage.keys():
+            raise ValueError("missing result token totals")
+    if any(type(v) is not int or v < 0 for v in counts.values()) or not any(counts.values()):
+        raise ValueError("unusable Claude API token totals")
+    i, o, r, w = counts.values()
+    table = pricing[model]
+    # The result aggregates calls. If their combined input exceeds the Haiku
+    # threshold, use the upper tier as a conservative bound, not a bill estimate.
+    p = rates(table.get("long_context", table) if i + r + w > 100_000 else table)
+    # Charge the higher TTL rate when the whole-call breakdown is unavailable.
+    short, long = 0, w
+    split = usage.get("cache_creation") or {}
+    five, hour = split.get("ephemeral_5m_input_tokens"), split.get("ephemeral_1h_input_tokens")
+    if type(five) is int and type(hour) is int and five >= 0 and hour >= 0 and five + hour == w:
+        short, long = five, hour
+    amount = (i*p["input"] + o*p["output"] + r*p["cache_read"]
+              + short*p["cache_write_5m"] + long*p["cache_write_1h"]) / 1_000_000
+    estimate = money(result.get("total_cost_usd", 0))
+    return max(amount, estimate), counts
+
+
+def headless_permissions(permissions: dict, *, principal: bool = False) -> dict:
+    """Allow routine work in Manual mode without dropping any base restrictions."""
+    # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB forces default (Manual) mode. Keep it on
+    # to protect the API key, and give both native Windows shells the same denies.
+    deny = permissions["deny"]
+    allow = (*permissions.get("allow", ()), *HEADLESS_TOOLS,
+             *(PRINCIPAL_TOOLS if principal else ()))
+    return {**permissions, "defaultMode": "default", "allow": list(dict.fromkeys(allow)),
+            "deny": list(dict.fromkeys([*deny, *("PowerShell" + rule[4:]
+                                                 for rule in deny if rule.startswith("Bash("))]))}
+
+
+def child_command(executable: str, model: str, effort: str | None, cap: Decimal) -> list[str]:
+    base = json.loads(PRINCIPAL_SETTINGS.read_text(encoding="utf-8"))
+    settings = {"fastMode": False, "permissions": headless_permissions(base["permissions"])}
+    cmd = [executable, "-p", "--bare", "--input-format", "stream-json",
+           "--output-format", "stream-json", "--verbose", "--model", model,
+           "--max-budget-usd", format(cap, "f"), "--permission-mode", "default",
+           "--permission-prompts", "none", "--setting-sources", "", "--strict-mcp-config",
+           "--settings", json.dumps(settings),
+           "--no-chrome", "--no-session-persistence", "--disable-slash-commands",
+           "--disallowedTools", "Agent", "Task", "WebSearch"]
+    return cmd + (["--effort", effort] if effort else [])
+
+
+def child_env(key: str, scratch: Path) -> dict:
+    # Allowlist the OS environment, rather than inheriting tokens, gateways,
+    # proxies, model overrides, or another provider's configuration.
+    system = {"APPDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "OS", "PATH",
+              "PATHEXT", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMDRIVE",
+              "SYSTEMROOT", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR"}
+    env = {k: v for k, v in os.environ.items() if k.upper() in system}
+    py = Path(sys.executable).parent
+    env["PATH"] = f"{py};{py / 'Scripts'};" + env.get("PATH", "")
+    return dict(env, ANTHROPIC_API_KEY=key, ANTHROPIC_BASE_URL="https://api.anthropic.com",
+                CLAUDE_CONFIG_DIR=str(scratch), CLAUDE_CODE_TMPDIR=str(scratch),
+                TEMP=str(scratch), TMP=str(scratch), AUTARCH_PY=sys.executable,
+                CLAUDE_CODE_SUBPROCESS_ENV_SCRUB="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+                CLAUDE_CODE_SKIP_PROMPT_HISTORY="1", DISABLE_AUTOUPDATER="1")

@@ -1,0 +1,6 @@
+# Autarch targets Windows (msvcrt, _winapi, PowerShell, Task Scheduler). Developed and tested on Python 3.14.
+# Almost all of the code is standard library. Third-party packages:
+playwright     # ops/browser/autarch_browser.py attaches to Edge over CDP (Microsoft Edge itself must be installed)
+pillow         # analytics.py report image (used when matplotlib is not installed; matplotlib is used first if present)
+psutil         # optional: better process identity checks in process_guard.py
+tzdata         # optional: IANA time zone data for the Eastern-time display on Windows

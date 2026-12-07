@@ -1,0 +1,44 @@
+# Lessons carried over from Autarch v1 (Aug–Nov 2026)
+
+Condensed from the Claude-supervisor era (Aug–Oct) and the Codex control-v2 era (Oct 30 – Nov 21).
+The full record is on a private git branch (not part of this public copy).
+
+## What failed, and why
+
+- **Process ate the budget.** Control-v2 ran ~236 sessions of ~2 minutes each. Most output
+  was receipts, hash-bound evidence, "qualification decisions", and three-session reviews of
+  those decisions. Commercial result: $0, no customer contact, no new product shipped after
+  the two KDP books. Don't rebuild that machinery.
+- **Workers couldn't act.** They were read-only with three fixed web GETs and one job-board
+  API. A business can't be run from there. You have real tools now; use them.
+- **Job-board demand screening is a dead end.** Himalayas/Freelancer/Sourcewell screening for
+  "a finite service an AI can deliver" found only listings recruiting human experts. Stopped
+  2026-11-21. Don't restart it without a genuinely new angle.
+- **KDP low-content books: launched, no sales.** Two word-search paperbacks have been live since
+  ~Oct 28 with zero orders through Nov 20 and no promotion. Saturated category; Amazon
+  discovery without ads/reviews is weak. A 60-day kill criterion was planned (~late Dec).
+- **Gig marketplaces fail the API filter.** Fiverr and Upwork (and Substack, Redbubble,
+  Society6, stock-photo sites) have no seller API, so every customer touch needs a human in a
+  browser. Etsy, Shopify, Printful/Printify, Beehiiv, Ghost and WordPress do have real APIs
+  (Aug 2026 check — re-verify).
+- **Owner-blocked work stalled for months.** The newsletter waited on Kevin's Ghost/Stripe setup
+  from September onward and never launched. Ask Kevin once, clearly, with exact steps, and pick
+  plans whose owner-only setup is small.
+
+## What Kevin has said he wants
+
+- A real business that AI runs with minimal input from him; experimentation is welcome;
+  judgment-based (not only mechanical) work is fine. A review stage plus his approval for money
+  is the safety net.
+- Approval only for **spending money** and **critical high-stakes decisions** (2026-12-04).
+- Progress he can see: shipped things and numbers, not process reports.
+- Eventually (not now): Autarch diagnoses and repairs itself.
+
+- **Number audits must check reproducibility, not just correctness (Dec 7).** The spreadsheet-kit video caption audit only
+  checked that on-screen results matched the live calculator; two videos still showed results a viewer couldn't
+  rebuild (hidden default supplies/travel; a wage never shown) and one caption said "no other costs". Every brief that
+  shows worked numbers (videos, pins, listings) must require: each result can be rebuilt from inputs shown or stated.
+
+- **Autarch's browser (Dec 7).** Reddit blocks headless Edge ("blocked by network security"); run real sites visible
+  (now the default). Leftover tabs made CDP attach slow and then time out at ~30 open pages; `page()` now trims them,
+  and `autarch_browser.py tabs` / `close-others` exist. Workers should still close what they open.
