@@ -61,10 +61,13 @@ The full record is on a private git branch (not part of this public copy).
 ## Dec 8, 2026: outreach, edits and string-surgery
 - Outreach: send on weekdays 9-11 AM in the recipient's time zone, never at night (Kevin: "could it be better to
   schedule these sending not at 3am"). Queue drafts with a reminder; don't send the moment they're written.
-- Contact forms are a thin channel: most need a phone or show a CAPTCHA. Commercial email (CAN-SPAM/CASL) needs a
+- Contact forms are exhausted as an outreach channel (Dec 8): round 1 delivered 2 of 7, round 2 checked ~65 candidates
+  and found none with both a usable form and a fitting page. Don't brief more form-hunting. Most need a phone or show a CAPTCHA. Commercial email (CAN-SPAM/CASL) needs a
   postal address we don't have, so email outreach is blocked until one exists.
 - The principal's own "small polish" of a reviewed draft put "a a" into a reviewed draft (that form hit a CAPTCHA, so it never went out). Re-read the final text after any
   edit, and have the sending worker check for doubled words before submitting.
 - A Python `s.replace(s[i:j], new)` with an empty slice inserts `new` between every character (run.py became 30 MB).
   Assert the slice is non-empty, or use exact Edit calls. Backslashes inside heredoc Python get mangled: use chr(92).
 - Clicks in Kevin's signed-in browsers (OAuth consent etc.) are ours via desktop control, not a task for him.
+- Claude API workers run `--bare` with no WebSearch/WebFetch: research briefs on that pool fail (search engines block
+  scraping). Give research to a pool with search, or fix the tool list first.
