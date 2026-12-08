@@ -1514,6 +1514,21 @@ def check_no_new_consoles(tmp: Path) -> None:
             pass
         rmtree_force(base)
 
+def check_opencode_retry() -> bool:
+    """Transient-network classifier and the 100-character thread-name limit."""
+    sys.path.insert(0, str(HERE))
+    import worker
+    eproto = ('rc=1 {"name": "UnknownError", "data": {"message": "EPROTO: The TLS handshake failed. '
+              'Does the server speak TLS on this port?"}}')
+    long = "\U0001f6e0 " + "x" * 150 + " \u00b7 Zen big-pickle (opencode) \u00b7 default"
+    name = worker.fit_name(long)
+    return (worker.is_transient_net_error(eproto) and worker.is_transient_net_error("read ECONNRESET")
+            and not worker.is_transient_net_error("HTTP 429 Too Many Requests ECONNRESET")
+            and not worker.is_transient_net_error("invalid key")
+            and len(name) <= 100 and name.endswith(" \u00b7 default") and "\u2026" in name
+            and worker.fit_name("short") == "short")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--require-clean", action="store_true", help="refuse to load uncommitted code")
@@ -1526,6 +1541,8 @@ def main() -> int:
             problems.append(f"{f.name} does not compile: {e}")
     if not problems and not check_health_processes():
         problems.append("health process test did not exclude desktop Codex or preserve fallback")
+    if not problems and not check_opencode_retry():
+        problems.append("opencode retry classifier or thread-name limit check failed")
     if args.require_clean:
         status = subprocess.run(["git", "status", "--porcelain", "--", "autarch", "start.ps1"], cwd=ROOT,
                                 capture_output=True, text=True, creationflags=NO_WINDOW)

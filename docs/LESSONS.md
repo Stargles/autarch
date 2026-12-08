@@ -54,3 +54,6 @@ The full record is on a private git branch (not part of this public copy).
   (`Get-CimInstance Win32_Process` grouped by name and parent) before guessing; the first guess (browser tabs) was wrong.
 
 - Watch for: any automatic process must be proven harmless on a real trigger before it is left on.
+- Maintenance workers editing `autarch/` in place break live tools mid-edit (Dec 7: a half-written `claude_api.py` made
+  `worker.py` and `wait.py` crash on import for a few minutes). Brief maintenance to work in a git worktree under
+  `autarch/state/tmp/` and copy the files back only after `selftest.py` passes there.

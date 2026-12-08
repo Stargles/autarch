@@ -803,7 +803,7 @@ def close_stopped_post(tid: str, message: str) -> None:
                 discord.edit_thread(tid, archived=False, locked=False)
             discord.post_to(tid, message, nonce=f"stop-{tid}")
     finally:
-        discord.edit_thread(tid, name=name[:100], archived=True, locked=True)
+        discord.edit_thread(tid, name=fit_name(name), archived=True, locked=True)
 
 
 def stop_worker(target: str, *, estimate: Decimal | None = None, message: str = STOP_LINE) -> int:
@@ -1140,6 +1140,19 @@ def run_codex(cmd: list[str], brief: str, task: str, label: str, effort: str, ru
     return ok, final, err, thread_id
 
 
+def fit_name(name: str, limit: int = 100) -> str:
+    """Fit a Discord thread name into `limit` characters: shorten the title part (before the first ' \u00b7 ') with an
+    ellipsis and keep the ' \u00b7 label \u00b7 effort' suffix; hard-cut only if the suffix alone is too long."""
+    if len(name) <= limit:
+        return name
+    head, sep, rest = name.partition(" \u00b7 ")
+    tail = sep + rest
+    room = limit - len(tail) - 1
+    if sep and room >= 8:
+        return head[:room].rstrip() + "\u2026" + tail
+    return name[:limit - 1].rstrip() + "\u2026"
+
+
 def open_post(task: str, label: str, effort: str, brief: str, run: WorkerRun):
     run.check_stop()
     title = f"\U0001f6e0 {task.strip()[:60]} · {label} · {effort}"
@@ -1149,7 +1162,7 @@ def open_post(task: str, label: str, effort: str, brief: str, run: WorkerRun):
     run.record["post_started"] = time.time()
     run.register()
     try:
-        discord.new_thread("workflows", title, opening, on_create=run.bind_thread)
+        discord.new_thread("workflows", fit_name(title), opening, on_create=run.bind_thread)
     except Exception as e:
         print(f"[worker] could not open a #workflows post: {e}", file=sys.stderr)
     return run.record.get("thread_id"), title
@@ -1162,7 +1175,7 @@ def close_post(tid, title: str, ok: bool, started: float, run: WorkerRun, *, det
     try:
         mark = "✅" if ok else "❌"
         discord.post_to(tid, f"{mark} **{'Finished' if ok else 'Failed'}** after {mins} min{detail}")
-        discord.edit_thread(tid, name=mark + title[1:], archived=True, locked=True)
+        discord.edit_thread(tid, name=fit_name(mark + title[1:]), archived=True, locked=True)
     except Exception as e:
         print(f"[worker] discord update failed: {e}", file=sys.stderr)
 
@@ -1544,74 +1557,121 @@ def opencode_note(part: dict) -> str | None:
     return f"-# \U0001f527 {tool}: {what[0][:110]}" if what else f"-# \U0001f527 {tool}"
 
 
+TRANSIENT_NET_RE = re.compile(r"EPROTO|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|socket hang up|"
+                              r"TLS handshake|handshake failed|network connection was lost|connection reset", re.I)
+AUTH_ERR_RE = re.compile(r"\b40[13]\b|unauthori[sz]ed|forbidden|invalid.{0,12}(api.?)?key|api key|authentication", re.I)
+OPENCODE_RETRIES = 3
+OPENCODE_BACKOFF = (10, 30, 60)   # seconds before retry 1, 2, 3
+CONTINUE_NOTE = ("Continue the task from where you stopped; check the files you already wrote. The connection dropped "
+                 "mid-run, so do not start over. When done, reply with your final report.")
+
+
+def is_transient_net_error(text: str) -> bool:
+    """True for a dropped or failed connection that is worth retrying; never for a 429/limit or an auth error."""
+    return bool(TRANSIENT_NET_RE.search(text)) and not RATE_RE.search(text) and not AUTH_ERR_RE.search(text)
+
+
 def run_opencode(cmd: list[str], env: dict, brief: str, task: str, label: str, timeout_min: float,
                  run: WorkerRun) -> tuple[bool, str, str]:
     """Run one `opencode run --format json` with the worker preamble on stdin, streaming to its own #workflows
-    post. Returns (ok, final report, error tail). A 429 stops the run at once; a wall-clock timeout kills it."""
+    post. Returns (ok, final report, error tail). A 429 stops the run at once; a wall-clock timeout kills it.
+    A transient network error (EPROTO, ECONNRESET, ETIMEDOUT, TLS handshake) is retried up to OPENCODE_RETRIES
+    times with a short backoff, continuing the same opencode session (`--session <id>`) so the agent keeps its
+    context; with no session id known, the original brief plus a note is run fresh. The one wall-clock deadline
+    covers all attempts."""
     tid, title = open_post(task, label, "default", brief, run)
     post = Thread(tid)
     started = time.time()
-    proc = run.spawn(cmd, cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                     text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
-    _record_worker_start("zen", started)
-    proc.stdin.write(PREAMBLE.format(root=ROOT) + brief)
-    proc.stdin.close()
-    err_tail: list[str] = []
-    errors: list[str] = []
+    deadline = started + timeout_min * 60
     texts: list[str] = []
+    session = ""
+    attempt, rc, err = 0, 1, ""
     state = {"limited": False, "timeout": False}
-
-    def stop_for_limit(msg: str) -> None:
-        if not state["limited"] and RATE_RE.search(msg):
-            state["limited"] = True
-            errors.append(f"rate limited (HTTP 429): {msg.strip()[:200]}")
-            kill_tree(proc)
-
-    def read_stderr() -> None:
-        for l in proc.stderr:
-            err_tail.append(l)
-            stop_for_limit(l)
-
-    def watchdog() -> None:
-        deadline = started + timeout_min * 60
-        while proc.poll() is None:
-            if time.time() > deadline:
-                state["timeout"] = True
-                errors.append(f"timed out after {timeout_min:g} minutes")
-                kill_tree(proc)
-                return
-            time.sleep(5)
-
-    threading.Thread(target=read_stderr, daemon=True).start()
-    threading.Thread(target=watchdog, daemon=True).start()
-    for line in proc.stdout:
+    while True:
+        this_cmd, stdin_text = cmd, PREAMBLE.format(root=ROOT) + brief
+        if attempt:
+            if session:
+                this_cmd, stdin_text = cmd[:-1] + ["--session", session, CONTINUE_NOTE], ""
+            else:
+                stdin_text += "\n\n" + CONTINUE_NOTE.replace("do not start over", "check what is already done first")
+        proc = run.spawn(this_cmd, cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+        _record_worker_start("zen", time.time())
         try:
-            ev = json.loads(line)
-        except ValueError:
-            continue
-        t, part = ev.get("type"), ev.get("part") or {}
-        if t == "text" and str(part.get("text") or "").strip():
-            texts.append(str(part["text"]).strip())
-            post.add(texts[-1])
-        elif t == "tool_use":
-            n = opencode_note(part)
-            if n:
-                post.add(n)
-        elif t == "error":
-            msg = json.dumps(ev.get("error") if ev.get("error") is not None else ev)[:400]
-            errors.append(msg)
-            post.add(f"⚠️ {msg}")
-            stop_for_limit(msg)
-            if state["limited"]:
-                break
-    rc = proc.wait()
+            proc.stdin.write(stdin_text)
+            proc.stdin.close()
+        except OSError:
+            pass
+        err_tail: list[str] = []
+        errors: list[str] = []
+
+        def stop_for_limit(msg: str, proc=proc, errors=errors) -> None:
+            if not state["limited"] and RATE_RE.search(msg):
+                state["limited"] = True
+                errors.append(f"rate limited (HTTP 429): {msg.strip()[:200]}")
+                kill_tree(proc)
+
+        def read_stderr(proc=proc, err_tail=err_tail, stop_for_limit=stop_for_limit) -> None:
+            for l in proc.stderr:
+                err_tail.append(l)
+                stop_for_limit(l)
+
+        def watchdog(proc=proc, errors=errors) -> None:
+            while proc.poll() is None:
+                if time.time() > deadline:
+                    state["timeout"] = True
+                    errors.append(f"timed out after {timeout_min:g} minutes")
+                    kill_tree(proc)
+                    return
+                time.sleep(5)
+
+        threading.Thread(target=read_stderr, daemon=True).start()
+        threading.Thread(target=watchdog, daemon=True).start()
+        for line in proc.stdout:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            t, part = ev.get("type"), ev.get("part") or {}
+            sid = ev.get("sessionID") or part.get("sessionID")
+            if isinstance(sid, str) and sid.startswith("ses_"):
+                session = sid
+            if t == "text" and str(part.get("text") or "").strip():
+                texts.append(str(part["text"]).strip())
+                post.add(texts[-1])
+            elif t == "tool_use":
+                n = opencode_note(part)
+                if n:
+                    post.add(n)
+            elif t == "error":
+                msg = json.dumps(ev.get("error") if ev.get("error") is not None else ev)[:400]
+                errors.append(msg)
+                post.add(f"\u26a0\ufe0f {msg}")
+                stop_for_limit(msg)
+                if state["limited"]:
+                    break
+        rc = proc.wait()
+        err = f"rc={rc} " + " | ".join(errors[-3:]) + " " + "".join(err_tail[-5:])
+        if (rc == 0 or state["limited"] or state["timeout"] or attempt >= OPENCODE_RETRIES
+                or run.stop_requested() or not is_transient_net_error(err)):
+            break
+        wait = OPENCODE_BACKOFF[min(attempt, len(OPENCODE_BACKOFF) - 1)]
+        if time.time() + wait >= deadline:
+            break
+        attempt += 1
+        how = f"continuing session {session}" if session else "no session id seen, rerunning the brief"
+        note = f"\U0001f501 Network error, retry {attempt}/{OPENCODE_RETRIES} in {wait}s ({how})."
+        print(f"[worker] {note}", flush=True)
+        post.add(note)
+        post.flush()
+        time.sleep(wait)
     if state["limited"]:
-        post.add("⛔ Stopped: the free pool answered HTTP 429 (Too Many Requests), so the run was cancelled "
+        post.add("\u26d4 Stopped: the free pool answered HTTP 429 (Too Many Requests), so the run was cancelled "
                  "and the pool is parked until its limit resets.")
     post.flush()
     ok = rc == 0 and not state["limited"] and not state["timeout"] and bool(texts)
     close_post(tid, title, ok, started, run)
-    err = f"rc={rc} " + " | ".join(errors[-3:]) + " " + "".join(err_tail[-5:])
     return ok, (texts[-1] if texts else ""), err
 
 
