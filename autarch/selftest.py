@@ -629,7 +629,7 @@ def check_claude_api(tmp: Path) -> None:
             assert os.environ["ANTHROPIC_API_KEY"] == "wrong-key"
             assert "--bare" in argv and "--no-session-persistence" in argv
             assert argv[argv.index("--model") + 1] == model
-            assert argv[argv.index("--max-budget-usd") + 1] == "8"
+            assert argv[argv.index("--max-budget-usd") + 1] == format(meter.money(cfg["per_run_max_usd"]), "f")
             assert fake_key not in json.dumps(argv)
             settings = json.loads(argv[argv.index("--settings") + 1])
             assert settings["fastMode"] is False
@@ -696,9 +696,10 @@ def check_claude_api(tmp: Path) -> None:
         assert meter.totals(first_next_month, first_next_month) == (0, 0, "")
 
         ledger.unlink()
-        with patch.dict(cfg, stop_at_usd=25):
+        one = meter.money(cfg["per_run_max_usd"]) + Decimal("5.280")  # Sonnet cushion: 1M input + 128K output
+        with patch.dict(cfg, stop_at_usd=float(one * Decimal("1.5"))):
             cap, held = meter.reserve(cfg, "in-flight", model)
-            assert cap == 8 and held == Decimal("13.280")
+            assert cap == meter.money(cfg["per_run_max_usd"]) and held == one
             try:
                 meter.reserve(cfg, "overlapping", model)
             except meter.Refused:
