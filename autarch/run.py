@@ -154,6 +154,7 @@ def principal_env(key: str | None) -> dict:
     env["PATH"] = f"{py};{py / 'Scripts'};" + env.get("PATH", "")
     env["AUTARCH_PY"] = sys.executable
     env["PYTHONIOENCODING"] = "utf-8"
+    env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"  # Gmail/Drive/Docs connectors are never used; their tool lists cost startup tokens
     for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_PROFILE",
                  "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID",
                  "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
@@ -191,6 +192,11 @@ def billing_event(ev: dict) -> bool:
 
 BILLING_DIAGNOSTIC = re.compile(r"^\s*(?:API Error\b|Credit balance\b|Payment required\b)", re.I)
 
+# The only built-in tools the principal gets. Every other tool schema (Workflow, Skill, worktree, cron, design,
+# plan mode, notebooks...) costs startup tokens and is never used headless: measured Dec 8 on haiku, all default
+# tools 29.2k tokens vs this set ~18k. Not permission rules. Bash AND PowerShell stay: which shell tool the CLI
+# offers depends on the launch environment (a probe from Git Bash got only PowerShell), so never drop either.
+PRINCIPAL_TOOLS = "Bash,PowerShell,Read,Write,Edit,Glob,Grep,Agent,WebSearch,WebFetch,TodoWrite,ToolSearch"
 
 class Principal:
     """One claude process. Lines from its stdout go onto self.events."""
@@ -220,6 +226,10 @@ class Principal:
             args += ["--permission-mode", "bypassPermissions"]
         if P.get("chrome"):
             args.append("--chrome")
+        else:
+            # Startup context: no claude.ai connector or other MCP tool lists (Chrome needs its own MCP).
+            args.append("--strict-mcp-config")
+        args += ["--disable-slash-commands", "--tools", PRINCIPAL_TOOLS]  # drops the skill list and unused tool schemas
         if resume:
             args += ["--resume", resume]
         self.proc = subprocess.Popen(
