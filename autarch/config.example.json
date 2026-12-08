@@ -2,8 +2,8 @@
   "principal": {
     "model": "claude-opus-5-5",
     "effort": "high",
-    "autocompact_tokens": 400000,
-    "handoff_context_tokens": 600000,
+    "autocompact_tokens": 550000,
+    "handoff_reminders": [400000, 500000],
     "idle_continue_limit": 3,
     "default_sleep_minutes": 60,
     "usage_limit_backoff_minutes": 30,
@@ -31,11 +31,12 @@
   "claude_api": {
     "_comment": "List prices from https://platform.claude.com/docs/en/about-claude/pricing (global inference). Set free_only_confirmed only for a key from the linked Max Console organization with no payment method, purchased balance, auto-reload or invoicing. Recheck before changing keys or billing; match cycle_day to the renewal day.",
     "free_only_confirmed": false,
+    "handoff_reminder_tokens": 250000,
     "cycle_day": 4,
     "stop_at_usd": 97,
     "principal_api_from": "2026-12-09T22:00:00Z",
     "principal_reserve_usd": 3,
-    "per_run_max_usd": 8,
+    "per_run_max_usd": 6,
     "default": "sonnet",
     "models": {
       "sonnet": "claude-sonnet-5-5",

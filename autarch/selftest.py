@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import traceback
 from contextlib import nullcontext, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
@@ -51,10 +52,15 @@ FAKE_CLAUDE = textwrap.dedent('''
             directive = "sleep 90m effort=high"
         elif prompt.startswith("SLEEP HANDOFF"):
             directive = "sleep 90m"
+        used = [10]
+        if os.path.exists("ctx-test.flag"):  # context grows past both reminder thresholds, then it hands off
+            os.remove("ctx-test.flag")
+            directive, used = "handoff", [350000, 410000, 420000, 505000]
         out({"type": "system", "subtype": "init", "session_id": sid})
-        out({"type": "assistant", "parent_tool_use_id": None, "message": {"model": "claude-opus-5-5",
-             "content": [{"type": "thinking", "thinking": "checking"}, {"type": "text", "text": "Did the work."}],
-             "usage": {"input_tokens": 10}}})
+        for n in used:
+            out({"type": "assistant", "parent_tool_use_id": None, "message": {"model": "claude-opus-5-5",
+                 "content": [{"type": "thinking", "thinking": "checking"}, {"type": "text", "text": "Did the work."}],
+                 "usage": {"input_tokens": n}}})
         out({"type": "result", "subtype": "success", "is_error": False,
              "result": "Did a block of work.\\nNEXT: " + directive, "num_turns": 12, "session_id": sid})
 ''')
@@ -93,6 +99,9 @@ DRIVER = textwrap.dedent('''
             return _Popen(args, **kw)  # read-only queries
         raise RuntimeError("selftest: unexpected process launch %r" % (args,))
     run.subprocess.Popen = fake_popen
+    sent = []
+    _send = run.Principal.send
+    run.Principal.send = lambda self, text: sent.append(text) or _send(self, text)
     run.procs.scan = lambda *args, **kwargs: ({}, set())
     run.CFG["discord"]["poll_seconds"] = 0
     run.P["effort"] = "high"  # The scenario must change effort even if the live default changes.
@@ -144,10 +153,19 @@ DRIVER = textwrap.dedent('''
                 "long sleep requested after the short wake": "turn 6 done" in log,
                 "long sleep handoff completed by current process": "turn 7 done" in log and R.mode == "sleeping",
             }
-        else:
+        elif stage == 5:
             checks = {
                 "long sleep woke fresh": "waking from a long sleep" in log and R.rt["generation"] == 2,
                 "fresh turn completed": R.rt["turn"] == 1 and R.mode == "sleeping",
+            }
+        else:
+            notes = [t for t in sent if t.startswith("Context note")]
+            checks = {
+                "NEXT: handoff started a fresh principal": R.rt["generation"] == 3 and R.rt["turn"] == 1
+                and R.mode == "sleeping",
+                "each reminder sent exactly once": notes == [run.handoff_reminder_text(400000),
+                                                              run.handoff_reminder_text(500000)],
+                "handoff noted in the log channel": any(r == "log" and "handed off" in t for r, t in messages),
             }
         missing = [name for name, passed in checks.items() if not passed]
         if not missing:
@@ -175,8 +193,15 @@ DRIVER = textwrap.dedent('''
                 assert launches[2:] == [("xhigh", sid)], launches
                 assert run.read_json(run.RUNTIME, {})["effort"] == "high", "handoff lost the chosen effort"
                 clock = R.wake_at
-            else:
+            elif stage == 5:
                 assert launches[3:] == [("high", None)], launches
+                clock = R.wake_at
+                (work / "ctx-test.flag").write_text("x", encoding="utf-8")
+            else:
+                assert launches[4:] == [("high", None)], launches
+                assert "handoff_reminders_sent" not in R.rt, "a fresh successor kept the old reminder state"
+                notes = [t for t in sent if t.startswith("Context note")]
+                assert "about 400k tokens" in notes[0] and "550k" in notes[0] and "about 500k tokens" in notes[1]
                 raise ChecksPassed
             stage += 1
             deadline = time.monotonic() + 80
@@ -801,6 +826,32 @@ def check_claude_wrapper(tmp: Path) -> None:
         assert last_row()["status"] == "measured"
         kill.assert_not_called()
 
+        # 1b. Context passes the worker threshold twice: ONE reminder goes into the session, stdin closes at the
+        #    result, and a final report ending in a HANDOFF NOTE comes back whole.
+        big = {"input_tokens": 10, "output_tokens": 50, "cache_read_input_tokens": 300000,
+               "cache_creation_input_tokens": 0}
+        note_report = "Did half.\nHANDOFF NOTE\nDone: the parser. Left: the tests. Files: tools/parse.py"
+        ctx_events = [{"type": "assistant", "message": {"id": "b1", "usage": big, "content": []}},
+                      {"type": "assistant", "message": {"id": "b2", "usage": dict(big, output_tokens=60), "content": []}},
+                      dict(final, result=note_report)]
+        alive[0] = True
+        rc, out, err, run = go(lines(*ctx_events), "reminder")
+        writes = [c.args[0] for c in proc.stdin.write.call_args_list]
+        assert rc == 0 and "HANDOFF NOTE" in out and last_row()["status"] == "measured", (out, last_row())
+        assert sum("Context note" in w for w in writes) == 1 and len(writes) == 2, writes
+        assert "about 300k tokens" in writes[-1] and worker.handoff_note(out.partition("\n[usage] ")[0]) == (
+            "Done: the parser. Left: the tests. Files: tools/parse.py"), writes
+        proc.stdin.close.assert_called()
+        # A worker under the threshold gets no reminder; a threshold of 0 keeps the old behaviour.
+        alive[0] = True
+        rc, out, err, run = go(lines(*events, final), "quiet")
+        assert sum("Context note" in c.args[0] for c in proc.stdin.write.call_args_list) == 0
+        with patch.object(worker, "_config", return_value={"claude_api": dict(
+                cfg, free_only_confirmed=True, handoff_reminder_tokens=0)}):
+            alive[0] = True
+            rc, out, err, run = go(lines(*ctx_events), "off")
+        assert sum("Context note" in c.args[0] for c in proc.stdin.write.call_args_list) == 0 and rc == 0
+
         # 2. The reader itself dies mid-run with the agent alive: the agent tree is killed, the report says so,
         #    the traceback is logged and in the run record text, and the debit is the streamed usage, not the hold.
         for error in (OSError("pipe broke"), ValueError("bad line")):
@@ -887,6 +938,116 @@ def check_claude_wrapper(tmp: Path) -> None:
         assert meter.correct_run("s2", "1.00", "t.jsonl") == Decimal("1.00")
         assert meter.totals(today, today) == (cost + 1, 0, "")
         assert meter.UsageTally().snapshot(model, cfg["prices_per_mtok"]) is None
+
+
+def check_handoffs(tmp: Path) -> None:
+    """Worker handoffs never stack: one continuation per handoff, at most 2 per brief, the note deleted once
+    the continuation starts, old notes swept after 2 days, and a health warning above 3 notes."""
+    import health
+    import housekeeping
+    import worker
+    from argparse import Namespace
+
+    state = tmp / "handoffs"
+    workers = state / "workers"
+    notes = workers / "handoffs"
+    started = []
+    report = "Did part.\nHANDOFF NOTE\nDone: step one. Left: step two. Files: a.py"
+    assert worker.handoff_note("All done.") is None and worker.handoff_note("x\nHANDOFF NOTE\nshort") is None
+    assert worker.handoff_note(report) == "Done: step one. Left: step two. Files: a.py"
+    assert "HANDOFF NOTE" in worker.PREAMBLE and "continuation worker" in worker.PREAMBLE
+    assert "HANDOFF NOTE" in worker.CLAUDE_REMINDER and "just finish normally" in worker.CLAUDE_REMINDER
+
+    def spawn(cmd):
+        started.append(cmd)
+        return 1
+
+    with (patch.object(worker, "WORKERS", workers), patch.object(worker, "STATE", state),
+          patch.object(worker, "ROOT", tmp / "no-stop-here"),
+          patch.object(worker, "spawn_detached", side_effect=spawn)):
+        workers.mkdir(parents=True)
+        (state / "tmp").mkdir()
+        a = Namespace(title="Big job", brief="Do the big job.", claude_api=True, model="sonnet", effort=None)
+        line = worker.continue_after_handoff(a, "r0", report)
+        assert "Continuation started" in line and len(started) == 1, line
+        assert not (notes / "r0.md").exists(), "the note outlived the start of its continuation"
+        request = json.loads(next((state / "tmp").glob("worker-*.json")).read_text(encoding="utf-8"))
+        assert request["title"] == "Big job (cont.)" and request["cont"] == 1 and request["claude_api"] is True
+        assert request["model"] == "sonnet" and request["brief"].startswith("Do the big job.")
+        assert "Left: step two" in request["brief"] and request["original_brief"] == "Do the big job."
+        for p in (state / "tmp").glob("worker-*.json"):
+            p.unlink()
+        assert "Continuation started" in worker.continue_after_handoff(Namespace(**request), "r1", report)
+        assert len(started) == 2
+        request2 = json.loads(next((state / "tmp").glob("worker-*.json")).read_text(encoding="utf-8"))
+        assert request2["cont"] == 2 and request2["title"] == "Big job (cont. 2)"
+        assert request2["brief"].count("Handoff note from the previous worker") == 1, "notes stacked in the brief"
+        line = worker.continue_after_handoff(Namespace(**request2), "r2", report)
+        assert "no new worker was started" in line and len(started) == 2, line
+        assert (notes / "r2.md").exists(), "the unused note was lost"
+        assert worker.continue_after_handoff(a, "r3", "All done, nothing left.") == "" and len(started) == 2
+
+        old, fresh = notes / "old.md", notes / "fresh.md"
+        old.write_text("n", encoding="utf-8")
+        fresh.write_text("n", encoding="utf-8")
+        os.utime(old, (time.time() - 3 * 86400,) * 2)
+        with patch.object(housekeeping, "STATE", state):
+            housekeeping.run()
+        assert not old.exists() and fresh.exists()
+
+        assert health.handoff_note_warning(state) is None  # r2.md + fresh.md
+        for n in ("c.md", "d.md"):
+            (notes / n).write_text("n", encoding="utf-8")
+        assert "4 worker handoff notes" in health.handoff_note_warning(state)
+
+
+def check_handoff_reminders(tmp: Path) -> None:
+    """Principal reminders: each threshold once per session, a jump past both sends only the firmer note,
+    compaction re-arms them, and the config matches the plan (reminders 400k/500k, compaction 550k)."""
+    import run
+
+    assert run.P["handoff_reminders"] == [400000, 500000] and run.P["autocompact_tokens"] == 550000
+    assert "handoff_context_tokens" not in run.P
+    t400, t500 = run.handoff_reminder_text(400000), run.handoff_reminder_text(500000)
+    assert "about 400k tokens" in t400 and "550k" in t400 and "NEXT: handoff" in t400
+    assert "about 500k tokens" in t500 and "NEXT: handoff" in t500 and t400 != t500
+    R = object.__new__(run.Runner)
+    R.rt, R.stop_sent, R.principal, R.ctx_tokens = {}, False, Mock(), 0
+    R.principal.send.return_value = True
+    R.save = Mock()
+
+    def at(n):
+        R.ctx_tokens = n
+        R.check_handoff_reminders()
+
+    def sent():
+        return [c.args[0] for c in R.principal.send.call_args_list]
+
+    with patch.object(run, "STOP", tmp / "no-stop"), patch.object(run, "log"):
+        for n in (10_000, 399_999):
+            at(n)
+        assert sent() == []
+        for n in (400_000, 450_000, 499_000):
+            at(n)
+        assert sent() == [t400]
+        for n in (500_000, 520_000, 549_000, 500_000):
+            at(n)
+        assert sent() == [t400, t500]
+        at(60_000)  # compaction: the count dropped, both re-arm
+        assert R.rt["handoff_reminders_sent"] == []
+        at(405_000)
+        assert sent() == [t400, t500, t400]
+        R.rt.pop("handoff_reminders_sent")  # a fresh successor
+        R.principal.send.reset_mock()
+        at(530_000)  # jumped past both: only the firmer one
+        at(540_000)
+        assert sent() == [t500]
+        R.principal.send.return_value = False  # a failed send is retried, not counted
+        R.rt.pop("handoff_reminders_sent")
+        R.principal.send.reset_mock()
+        at(410_000)
+        at(411_000)
+        assert len(sent()) == 2 and not R.rt.get("handoff_reminders_sent")
 
 
 def check_worker_stop(tmp: Path) -> None:
@@ -1587,6 +1748,8 @@ def main() -> int:
             check_status(tmp)
             check_claude_api(tmp)
             check_claude_wrapper(tmp)
+            check_handoffs(tmp)
+            check_handoff_reminders(tmp)
             check_worker_stop(tmp)
             check_public_sync(tmp)
             check_windowless_guard(tmp)

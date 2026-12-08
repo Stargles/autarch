@@ -118,9 +118,19 @@ started, and delete your scratch files. Verify load-bearing facts against primar
 created, and anything you could not verify.
 Customer-facing text (listings, pages, guides, posts, emails, video scripts) follows docs/WRITING.md (no AI-sounding phrasing); check your text against its banned list before you finish.
 If you put anything live or start an open loop outside this repo (a new account, channel, listing, page, post, comment, submission for review, message awaiting a reply), add or update its row in ops/WATCHLIST.md before you finish (follow that file's format), and say so in your report.
+A very long job may stop at a clean point instead of running out of room. If you do, end your final report with a line `HANDOFF NOTE` followed by what is done, what is left and which files you touched; one continuation worker will pick it up from there. If the job is nearly finished, just finish it.
 
 TASK
 """
+
+MAX_CONTINUATIONS = 2
+HANDOFF_NOTE = re.compile(r"^[ \t>*#_-]*HANDOFF NOTE[ \t*_]*:?[ \t]*\n(.+)\Z", re.M | re.S)
+CLAUDE_REMINDER = (
+    "Context note: this session is at about {k}k tokens. When you reach a clean point (nothing half-done, "
+    "scratch files and browser tabs cleaned up), consider wrapping up. If work remains, end your final "
+    "report with a line `HANDOFF NOTE` followed by what's done, what's left and the files you touched; "
+    "a continuation worker will pick it up. If you're nearly finished, just finish normally."
+)
 
 
 def codex_binary() -> Path:
@@ -849,6 +859,51 @@ def stop_worker(target: str, *, estimate: Decimal | None = None, message: str = 
         return 1
 
 
+def handoff_note(report: str) -> str | None:
+    """The note a worker left after a `HANDOFF NOTE` line at the end of its final report, if any."""
+    m = HANDOFF_NOTE.search(report or "")
+    note = m.group(1).strip() if m else ""
+    return note if len(note) >= 20 else None
+
+
+def continue_after_handoff(a: argparse.Namespace, run_id: str, report: str) -> str:
+    """If the finished worker handed off, save its note and start ONE continuation worker (same pool and
+    model, title + " (cont.)", brief = original brief + note), at most MAX_CONTINUATIONS per original brief.
+    The note is deleted as soon as the continuation has started. Returns a line for the report ("" = no
+    handoff)."""
+    note = handoff_note(report)
+    if note is None:
+        return ""
+    folder = WORKERS / "handoffs"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{run_id}.md"
+    _atomic_write(path, note + "\n")
+    done = int(getattr(a, "cont", 0) or 0)
+    if done >= MAX_CONTINUATIONS:
+        return (f"[handoff] The worker handed off again but this brief already has {done} continuations; "
+                f"no new worker was started. Note kept at autarch/state/workers/handoffs/{path.name}.")
+    if (ROOT / "STOP").exists():
+        return f"[handoff] STOP is set; no continuation started. Note kept at autarch/state/workers/handoffs/{path.name}."
+    original = getattr(a, "original_brief", None) or a.brief
+    base = getattr(a, "original_title", None) or a.title
+    new_id = uuid.uuid4().hex
+    row = dict(vars(a), cont=done + 1, original_brief=original, original_title=base,
+               title=base + (" (cont.)" if done == 0 else f" (cont. {done + 1})"),
+               brief=original + "\n\n## Handoff note from the previous worker\n"
+               "An earlier worker on this brief stopped at a clean point and left the note below. Continue from "
+               f"there and do not redo finished work. This is continuation {done + 1} of at most {MAX_CONTINUATIONS}.\n\n"
+               + note)
+    request = request_path(new_id)
+    try:
+        _atomic_write(request, json.dumps(row, ensure_ascii=False))
+        spawn_detached([sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), "--_run", new_id])
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
+        request.unlink(missing_ok=True)
+        return f"[handoff] Could not start the continuation ({e}). Note kept at autarch/state/workers/handoffs/{path.name}."
+    path.unlink(missing_ok=True)
+    return f"[handoff] Continuation started as \"{row['title']}\" (run {new_id}); it has the original brief plus the note."
+
+
 def run_detached(run_id: str) -> int:
     nowindow.install()  # this process has no console: any child started without CREATE_NO_WINDOW would open one
     request = request_path(run_id)
@@ -857,6 +912,7 @@ def run_detached(run_id: str) -> int:
     run = WorkerRun(run_id, a.title)
     out, err = io.StringIO(), io.StringIO()
     rc = 1
+    handoff_line = ""
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
             WORKERS.mkdir(parents=True, exist_ok=True)
@@ -865,6 +921,11 @@ def run_detached(run_id: str) -> int:
             if (ROOT / "STOP").exists():
                 raise SystemExit("REFUSED: STOP is set.")
             rc = perform(a, a.brief, run)
+            if rc == 0 and not run.stop_requested():
+                try:
+                    handoff_line = continue_after_handoff(a, run_id, out.getvalue().partition("\n[usage] ")[0])
+                except Exception as e:  # a failed handoff must never lose the finished report
+                    handoff_line = f"[handoff] could not process the handoff note: {type(e).__name__}: {e}"
         except SystemExit as e:
             if isinstance(e.code, int):
                 rc = e.code
@@ -879,6 +940,9 @@ def run_detached(run_id: str) -> int:
                     print(STOP_LINE)
                 RESULTS.mkdir(parents=True, exist_ok=True)
                 output, stderr = out.getvalue(), err.getvalue()
+                if handoff_line:
+                    head, sep, tail = output.partition("\n[usage] ")
+                    output = head.rstrip("\n") + "\n\n" + handoff_line + "\n" + (sep + tail if sep else "")
                 _atomic_write(RESULTS / f"{run_id}.json", json.dumps({
                     "title": a.title, "finished": time.time(), "ok": rc == 0, "code": rc,
                     "report": output.rpartition("\n[usage] ")[0].rstrip()
@@ -1260,6 +1324,10 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
     reconciled = False
     killed_by_wrapper = False
     wrapper_note = ""
+    remind_at = int(cfg.get("handoff_reminder_tokens") or 0)
+    reminded = False         # the one context reminder was sent into the session
+    result_texts: list[str] = []
+    stdin_lock = threading.Lock()
 
     def stop_agent() -> str:
         """Kill the agent's whole process tree if it is still alive; say which it was."""
@@ -1304,6 +1372,8 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
         else:
             ok = True
             final = redact(str(result.get("result") or "")).strip()
+            if reminded and len(result_texts) > 1:  # the reminder started its own turn: keep every report
+                final = "\n\n".join(redact(t).strip() for t in result_texts if t.strip())
 
     try:
         tid, title = open_post(redact(a.title), f"Claude API {feed.model_name(model)}", a.effort or "default", redact(brief), run)
@@ -1324,12 +1394,35 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
                 timer.daemon = True
                 timer.start()
 
+                def write_stdin(text: str, close: bool = False) -> bool:
+                    with stdin_lock:
+                        try:
+                            if text:
+                                proc.stdin.write(text)
+                                proc.stdin.flush()
+                            if close:
+                                proc.stdin.close()
+                            return True
+                        except (OSError, ValueError):
+                            return False
+
                 def feed_stdin() -> None:
-                    try:
-                        proc.stdin.write(data)
-                        proc.stdin.close()
-                    except (OSError, ValueError):
-                        pass
+                    # With a reminder threshold, stdin stays open until the first result so the wrapper can
+                    # push one message into the running session, like the runner does for owner messages.
+                    write_stdin(data, close=not remind_at)
+
+                def maybe_remind(ev: dict) -> None:
+                    nonlocal reminded
+                    if reminded or not remind_at or ev.get("type") != "assistant" or ev.get("parent_tool_use_id"):
+                        return
+                    use = (ev.get("message") or {}).get("usage") or {}
+                    ctx = sum(n for n in (use.get(k) for k in ("input_tokens", "cache_read_input_tokens",
+                                                               "cache_creation_input_tokens")) if type(n) is int)
+                    if ctx >= remind_at:
+                        reminded = True
+                        text = CLAUDE_REMINDER.format(k=ctx // 1000)
+                        write_stdin(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+                        live.add(f"-# context reminder sent at about {ctx // 1000}k tokens")
 
                 writer = threading.Thread(target=feed_stdin, daemon=True)
                 writer.start()
@@ -1359,14 +1452,22 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
                         return
                     if tally.add(ev):
                         save_estimate()
+                    maybe_remind(ev)
                     if ev.get("type") == "result":
-                        multiple |= bool(result)
+                        multiple |= bool(result) and not reminded
+                        result_texts.append(str(ev.get("result") or ""))
+                        if remind_at:
+                            write_stdin("", close=True)  # the session ends after any turn already queued
                         result = ev
                         metering = None
                         if not multiple:
                             try:
                                 cost, counts = claude_api.result_cost(result, model, cfg["prices_per_mtok"])
                                 metering = {"usd": str(cost), "usage": counts}
+                                if reminded:  # more than one turn: never debit less than the streamed total
+                                    snap = tally.snapshot(model, prices)
+                                    if snap is not None and Decimal(snap["usd"]) > cost:
+                                        metering = {"usd": snap["usd"], "usage": snap["usage"]}
                             except claude_api.METER_ERRORS:
                                 pass  # A stopped run without reliable totals keeps the hold as its debit.
                         try:

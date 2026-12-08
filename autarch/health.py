@@ -397,6 +397,19 @@ def state_size_note(path, limit=15 * 1024):
     return None
 
 
+def handoff_note_warning(state):
+    """Worker handoff notes are deleted when their continuation starts; more than 3 lying around means
+    continuations are not starting."""
+    try:
+        left = len(list((state / "workers" / "handoffs").glob("*.md")))
+    except OSError:
+        return None
+    if left > 3:
+        return (f"{left} worker handoff notes are piling up in autarch/state/workers/handoffs "
+                "(continuations are capped at 2 per brief; find out why they are not starting)")
+    return None
+
+
 def watchlist_warnings(root=HERE.parent, now=None):
     now = time.time() if now is None else now
     ops = root / "ops" / "WATCHLIST.md"
@@ -537,6 +550,9 @@ def main(argv=None, state=STATE):
         add(3, "Could not check free disk space on the Autarch drive")
     for message in [*watchlist_warnings(), *cadence_warnings()]:
         add(3, message)
+    stale = handoff_note_warning(state)
+    if stale:
+        add(3, stale)
     mirror_warning = public_sync_warning(state / "public_sync.log", now)
     if mirror_warning:
         add(3, mirror_warning)

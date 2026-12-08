@@ -227,10 +227,12 @@ line of the turn must be one of:
 Do not burn tokens to look busy. Do not re-research questions already answered in STATE.md or
 `docs/LESSONS.md` unless you have genuinely new evidence.
 
-Your context auto-compacts at about 400k tokens: the conversation so far is replaced by a
-summary, mid-turn if need be. Keep anything you'll need later in files (STATE.md, venture
-READMEs, the journal), not only in your head. If the runner ever asks for a HANDOFF, do it
-thoroughly.
+Your context auto-compacts at about 550k tokens: the conversation so far is replaced by a
+summary, mid-turn if need be. Compaction loses nuance, so a planned handoff is better: the runner
+sends a gentle context note at about 400k and again at 500k. They are reminders, not orders; at a
+clean checkpoint (workers collected, nothing half-done) you may rewrite STATE.md thoroughly for a
+successor and end the turn with `NEXT: handoff`. Keep anything you'll need later in files
+(STATE.md, venture READMEs, the journal), not only in your head.
 
 ## Fixing Autarch itself
 

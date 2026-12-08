@@ -8,6 +8,7 @@ or anything outside the places listed here.
   - autarch/state/attachments/   Kevin's Discord attachments, after 7 days
   - autarch/state/tmp/           worker/principal scratch files, after 2 days
   - autarch/state/workers/       leftover *.last.txt files, after 1 day
+  - autarch/state/workers/handoffs/  unused worker handoff notes, after 2 days
   - %TEMP%\\claude\\<repo path with dashes>\\   the principal's task outputs and
                                  briefs, after 7 days
   - ~/.codex/sessions            Codex logs of Autarch's own worker runs (originator
@@ -124,6 +125,7 @@ def run(now: float | None = None) -> dict:
         "attachments": (STATE / "attachments", 7, "*"),
         "scratch": (STATE / "tmp", 2, "*"),
         "worker leftovers": (STATE / "workers", 1, "*.last.txt"),
+        "worker handoff notes": (STATE / "workers" / "handoffs", 2, "*.md"),
         "principal temp": (temp_root, 7, "*"),
     }.items():
         report[name] = _sweep(folder, days, now, pattern)

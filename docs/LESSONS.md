@@ -63,7 +63,7 @@ The full record is on a private git branch (not part of this public copy).
   schedule these sending not at 3am"). Queue drafts with a reminder; don't send the moment they're written.
 - Contact forms are a thin channel: most need a phone or show a CAPTCHA. Commercial email (CAN-SPAM/CASL) needs a
   postal address we don't have, so email outreach is blocked until one exists.
-- The principal's own "small polish" of a reviewed draft put "a a" into a sent message. Re-read the final text after any
+- The principal's own "small polish" of a reviewed draft put "a a" into a reviewed draft (that form hit a CAPTCHA, so it never went out). Re-read the final text after any
   edit, and have the sending worker check for doubled words before submitting.
 - A Python `s.replace(s[i:j], new)` with an empty slice inserts `new` between every character (run.py became 30 MB).
   Assert the slice is non-empty, or use exact Edit calls. Backslashes inside heredoc Python get mangled: use chr(92).

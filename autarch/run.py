@@ -7,8 +7,9 @@ Keeps ONE long-lived Claude Code session (the principal) working for hours:
 * owner messages from Discord are pushed into the session as they arrive;
 * when a turn ends the principal is told to continue, or sleeps if it asked to
   (final line `NEXT: sleep 90m`), waking early for any owner message;
-* above `handoff_context_tokens` of live context it writes a handoff into STATE.md and
-  a fresh successor principal starts immediately;
+* as live context passes each `handoff_reminders` threshold (400k, 500k) it sends one gentle
+  reminder, mid-turn, that the principal may hand off at a clean checkpoint (`NEXT: handoff`
+  starts a fresh successor); the CLI itself auto-compacts at `autocompact_tokens` (550k);
 * a usage limit, crash or auth failure pauses and then RESUMES the same session;
 * the STOP file (or `/stop` from the owner) checkpoints and shuts down;
 * `autarch/state/restart.request` restarts the runner at the next clean turn boundary (no
@@ -397,13 +398,26 @@ def continue_prompt(turn: int) -> str:
     )
 
 
-HANDOFF_PROMPT = (
-    "HANDOFF — your context is above the handoff threshold. Finish the step you are on, then rewrite "
-    "STATE.md as a complete handoff for a fresh successor who has none of your context: mission status, "
-    "what works, what failed and why, live commitments (customers, listings, approvals, money), the "
-    "exact next actions, and where every artifact lives. Close with a short session report as usual, then end "
-    "your turn with `NEXT: handoff`."
-)
+HANDOFF_REMINDERS = {
+    400000: (
+        "Context note: you're at about 400k tokens. When you reach a clean checkpoint (workers collected, "
+        "nothing half-done), consider handing off: rewrite STATE.md for a successor and end the turn with "
+        "`NEXT: handoff`. Automatic compaction happens at 550k."
+    ),
+    500000: (
+        "Context note: you're at about 500k tokens, and automatic compaction at 550k loses nuance that a "
+        "written handoff keeps. Handing off at the next clean checkpoint would be better than being "
+        "compacted: rewrite STATE.md for a successor and end the turn with `NEXT: handoff`. If you're "
+        "mid-task, finish the step first."
+    ),
+}
+
+
+def handoff_reminder_text(threshold: int) -> str:
+    """Wording for a configured threshold: the nearest built-in text at or below it, with the number adjusted."""
+    base = HANDOFF_REMINDERS[max([t for t in HANDOFF_REMINDERS if t <= threshold] or [min(HANDOFF_REMINDERS)])]
+    return base.replace("about 400k", f"about {threshold // 1000}k").replace("about 500k", f"about {threshold // 1000}k")
+
 
 STOP_PROMPT = (
     "OWNER STOP — the owner has stopped Autarch. Do not start anything new. Bring STATE.md up to date "
@@ -542,7 +556,6 @@ class Runner:
         self.mode = "starting"
         self.wake_at: datetime | None = None
         self.stop_sent = False
-        self.handoff_sent = False
         self.sleep_handoff_sent = False
         self.short_turns = 0
         self.bg_tasks: list[str] = []   # the principal's background tasks still running
@@ -832,7 +845,9 @@ class Runner:
         key = None if force_plan else claude_api.principal_key(
             API, now(), P["model"], self.rt.get("principal_api_blocked_cycle"))
         self.principal = Principal(resume, self.effort, key)
-        self.handoff_sent = self.stop_sent = False
+        self.stop_sent = False
+        if fresh:
+            self.rt.pop("handoff_reminders_sent", None)
         if not quiet or self.mode != "sleeping":
             self.mode = "working"
         log(f"principal gen {self.rt['generation']} {'resumed' if resume else 'started'} "
@@ -878,6 +893,23 @@ class Runner:
             return why if billing else "Claude API meter unavailable"
         return why if billing else blocked
 
+    def check_handoff_reminders(self) -> None:
+        """Send each gentle handoff reminder once per principal session, as soon as live context
+        first passes its threshold (mid-turn, the way owner messages arrive). Only the highest
+        threshold crossed is sent if several were jumped. A threshold re-arms when context falls
+        well below it (compaction); a fresh successor starts with none sent."""
+        marks = sorted(int(t) for t in P.get("handoff_reminders") or [])
+        old = self.rt.get("handoff_reminders_sent", [])
+        sent = [t for t in old if self.ctx_tokens >= 0.8 * t]
+        crossed = [t for t in marks if self.ctx_tokens >= t and t not in sent]
+        if crossed and self.principal and not self.stop_sent and not STOP.exists():
+            if self.principal.send(handoff_reminder_text(crossed[-1])):
+                sent += crossed
+                log(f"handoff reminder sent at ctx={self.ctx_tokens} (threshold {crossed[-1]})")
+        if sent != old:
+            self.rt["handoff_reminders_sent"] = sent
+            self.save()
+
     def handle_event(self, ev: dict) -> str | None:
         t = ev.get("type")
         if self.principal.auth == "api" and (t == "_billing_error" or billing_event(ev)):
@@ -918,6 +950,7 @@ class Runner:
             ctx = u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
             if ctx and not ev.get("parent_tool_use_id"):
                 self.ctx_tokens = ctx
+                self.check_handoff_reminders()
         elif t == "result":
             return "result"
         elif t == "_exit":
@@ -956,12 +989,12 @@ class Runner:
             self.post_report(text, next_start(None, stopped=True))
             self.shutdown("stopped by owner")
             return
-        handoff_done = self.handoff_sent or action == "handoff"
+        handoff_done = action == "handoff"
         if switched:
             # No new API work may be sent after this result. Preserve the session
             # even when the normal handoff would have started a fresh generation.
             self.switch_to_plan(switched, quiet=True)
-            if handoff_done or self.ctx_tokens >= P["handoff_context_tokens"]:
+            if handoff_done:
                 self.post_report(text, next_start(None))
                 self.principal.send("RESUMED on the Claude plan. Check STATE.md and any detached workers, then continue.")
                 return
@@ -971,12 +1004,6 @@ class Runner:
             notify("log", f"↻ Principal gen {self.rt['generation']} handed off at ≈{self.ctx_tokens:,} context tokens; successor starting.")
             self.principal.close()
             self.start_principal(fresh=True)
-            return
-        if self.ctx_tokens >= P["handoff_context_tokens"]:
-            if not self.bg_tasks:
-                self.post_report(text, next_start(None))
-            self.handoff_sent = True
-            self.principal.send(HANDOFF_PROMPT)
             return
         if self.bg_tasks:
             # It ended a turn while its own subagents still run. Turns are meant to be long work
