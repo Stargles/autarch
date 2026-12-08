@@ -858,6 +858,33 @@ def check_claude_wrapper(tmp: Path) -> None:
         assert meter.settle_stopped("s2", None, observed=None) == ("stopped-unmetered", held)
         today = date.today()
         assert meter.totals(today, today) == (cost + held, 0, "")
+        # A transcript correction lowers a stopped-unmetered run only; measured/estimated runs ignore it.
+        for bad in (Decimal("0.01"), held, held + 1):
+            try:
+                meter.correct_run("s1", bad, "x")
+                raise AssertionError("corrected a stopped-estimated run")
+            except ValueError:
+                pass
+        with meter.ledger_lock():  # a hand-written row for a non-unmetered run must change nothing
+            meter.append({"event": "correct", "run": "s1", "date": today.isoformat(),
+                          "status": meter.CORRECTION_STATUS, "usd": "0", "was": str(cost), "source": "x"})
+        assert meter.totals(today, today) == (cost + held, 0, "")
+        try:
+            meter.correct_run("s2", held, "x")  # not lower
+            raise AssertionError("raised a run")
+        except ValueError:
+            pass
+        assert meter.correct_run("s2", "1.25", "t.jsonl") == Decimal("1.25")
+        assert meter.totals(today, today) == (cost + Decimal("1.25"), 0, "")
+        assert meter.settle_stopped("s2") == ("stopped-unmetered", held)  # settling is unaffected
+        assert json.loads(ledger.read_text(encoding="utf-8").splitlines()[-1])["was"] == str(held)
+        try:
+            meter.correct_run("s2", "1.25", "t.jsonl")  # not lower than the current figure
+            raise AssertionError("repeated correction")
+        except ValueError:
+            pass
+        assert meter.correct_run("s2", "1.00", "t.jsonl") == Decimal("1.00")
+        assert meter.totals(today, today) == (cost + 1, 0, "")
         assert meter.UsageTally().snapshot(model, cfg["prices_per_mtok"]) is None
 
 

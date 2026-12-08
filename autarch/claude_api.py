@@ -114,6 +114,20 @@ def ledger_rows():
         yield json.loads(line)
 
 
+CORRECTION_STATUS = "remetered-from-transcript"
+
+
+def corrections(rows) -> dict:
+    """Measured figures that may lower a run settled as stopped-unmetered. breakdown() applies them only to
+    that status: a correction for a measured or estimated run, or for an unknown run, changes nothing."""
+    fixes = {}
+    for row in rows:
+        if row["event"] == "correct" and row.get("status") == CORRECTION_STATUS:
+            new = money(row["usd"])
+            fixes[row["run"]] = min(new, fixes.get(row["run"], new))
+    return fixes
+
+
 def breakdown(start: date, today: date) -> tuple[Decimal, Decimal, Decimal, str]:
     """Caller holds ledger_lock. A run spanning cycles counts in both, never neither."""
     pending = {}
@@ -121,10 +135,16 @@ def breakdown(start: date, today: date) -> tuple[Decimal, Decimal, Decimal, str]
     principal = Decimal(0)
     status = ""
     seen = set()
-    for row in ledger_rows():
+    rows = list(ledger_rows())
+    fixes = corrections(rows)
+    for row in rows:
         run_id, event = row["run"], row["event"]
         at = date.fromisoformat(row["date"])
         amount = money(row["usd"])
+        if event == "correct":
+            continue  # Applied below, to the stopped-unmetered finish it lowers.
+        if event == "finish" and row["status"] == "stopped-unmetered" and run_id in fixes:
+            amount = min(amount, fixes[run_id])
         if event == "reserve" and run_id not in seen and amount > 0:
             seen.add(run_id)
             pending[run_id] = (at, amount)
@@ -299,7 +319,7 @@ def settle_stopped(run_id: str, metering: dict | None = None, *,
                    observed: dict | None = None) -> tuple[str, Decimal] | None:
     """Release a stopped worker's hold once, without parking the pool. Caller has confirmed exit."""
     with ledger_lock():
-        rows = [row for row in ledger_rows() if row["run"] == run_id]
+        rows = [row for row in ledger_rows() if row["run"] == run_id and row["event"] != "correct"]
         if not rows:
             return None  # Not a reserved API worker.
         reservation = rows[0]
@@ -326,6 +346,37 @@ def settle_stopped(run_id: str, metering: dict | None = None, *,
         append({"event": "finish", "run": run_id, "date": today.isoformat(), "model": reservation["model"],
                 "status": status, "usd": str(cost), "usage": usage})
         return status, cost
+
+
+def correct_run(run_id: str, usd, source: str) -> Decimal:
+    """Append one correction that lowers a stopped-unmetered run to a figure measured from a transcript
+    (priced with transcript_cost). Refuses any other run and any amount that does not lower it.
+    Append-only, under the ledger lock. Returns the new cost."""
+    new = money(usd)
+    with ledger_lock():
+        rows = [row for row in ledger_rows() if row["run"] == run_id]
+        done = [r for r in rows if r["event"] == "finish"]
+        if len(done) != 1 or done[0]["status"] != "stopped-unmetered":
+            raise ValueError("only a stopped-unmetered run can be corrected")
+        current = min(money(done[0]["usd"]), corrections(rows).get(run_id, money(done[0]["usd"])))
+        if not new < current:
+            raise ValueError("a correction may only lower the run's cost")
+        append({"event": "correct", "run": run_id, "date": date.today().isoformat(),
+                "status": CORRECTION_STATUS, "usd": str(new), "was": str(current), "source": source})
+    return new
+
+
+def transcript_cost(path, model: str, pricing: dict) -> dict | None:
+    """Price a Claude Code session transcript (JSONL) like a live stream: largest usage per message id.
+    Same shape as UsageTally.snapshot, or None when it holds no priceable usage."""
+    tally = UsageTally()
+    with Path(path).open(encoding="utf-8", errors="replace") as file:
+        for line in file:
+            try:
+                tally.add(json.loads(line))
+            except ValueError:
+                continue
+    return tally.snapshot(model, pricing)
 
 
 class UsageTally:
