@@ -57,3 +57,14 @@ The full record is on a private git branch (not part of this public copy).
 - Maintenance workers editing `autarch/` in place break live tools mid-edit (Dec 7: a half-written `claude_api.py` made
   `worker.py` and `wait.py` crash on import for a few minutes). Brief maintenance to work in a git worktree under
   `autarch/state/tmp/` and copy the files back only after `selftest.py` passes there.
+
+## Dec 8, 2026: outreach, edits and string-surgery
+- Outreach: send on weekdays 9-11 AM in the recipient's time zone, never at night (Kevin: "could it be better to
+  schedule these sending not at 3am"). Queue drafts with a reminder; don't send the moment they're written.
+- Contact forms are a thin channel: most need a phone or show a CAPTCHA. Commercial email (CAN-SPAM/CASL) needs a
+  postal address we don't have, so email outreach is blocked until one exists.
+- The principal's own "small polish" of a reviewed draft put "a a" into a sent message. Re-read the final text after any
+  edit, and have the sending worker check for doubled words before submitting.
+- A Python `s.replace(s[i:j], new)` with an empty slice inserts `new` between every character (run.py became 30 MB).
+  Assert the slice is non-empty, or use exact Edit calls. Backslashes inside heredoc Python get mangled: use chr(92).
+- Clicks in Kevin's signed-in browsers (OAuth consent etc.) are ours via desktop control, not a task for him.
