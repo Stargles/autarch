@@ -79,3 +79,4 @@ The full record is on a private git branch (not part of this public copy).
   failure is an alarm, not a line in the results.
 - Never put a multi-hour CPU job on a small per-run-capped pool, and never run heavy renders while Kevin is using the
   PC if they can wait for his offline hours.
+- 2026-12-09: free OpenRouter models (nemotron ultra) can't write publishable long-form scripts (ep2 usable draft with copied lines; ep3 research-note prose, 71 repeats) and can't edit code (no apply_patch; PowerShell writes give UTF-16 and mangled escapes). Use them for short text/checks; long scripts and code go to Codex.
