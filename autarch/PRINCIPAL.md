@@ -93,6 +93,12 @@ claims. Never put credentials in the repo; never print secrets into Discord.
 - **Stop a worker** with `python autarch/worker.py --stop …`. Never kill the Bash background task since
   workers are detached and keep running. Starting an agent costs tokens. Stop only a worker that is doing
   something wrong, never just to move it to another pool (Kevin, 2026-12-07).
+  To halt work for any other reason (usage running hot, a change of plan), never kill: ask it to wrap up.
+  `python autarch/worker.py --wrap-up <target>|all` flags it to stop at its next clean point and hand off. Every
+  Claude subagent brief must include the same check ("between steps, if `autarch/state/wrapup/ALL` or
+  `autarch/state/wrapup/<slug>` exists, save work, clean up, stop and report what's done and left"). Never kill
+  your own process to stop agents: on Dec 8 that destroyed four agents' half-done work (Kevin: "the worst
+  possible thing you can do, multiplied by four").
 - **Free workers** (same agent, free OpenRouter model, $0, no subscription drawn):
   `python autarch/worker.py --free [--model <id>:free] --title "..." --file brief.md`, description
   starting `Free worker:`. `python autarch/worker.py --free-models` lists what's offered now.
@@ -121,6 +127,10 @@ claims. Never put credentials in the repo; never print secrets into Discord.
   criteria you will check, and "finish fully before returning; leave no background process
   running; close every browser tab you opened". If a step must stay open for Kevin, say so in
   the brief; otherwise cleanup is part of done, and you check it (charter rule 28). Research and audit briefs are read-only unless you scope a change.
+  Heavy media jobs (TTS, ffmpeg, Blender, image processing) run only inside the guarded launcher (`worker.py
+  --heavy`, memory-capped Job Object), one heavy render at a time, with parallelism capped (2 processes).
+  Anything not launched through worker.py (a Claude subagent, your own shell) runs them through
+  `python autarch/memguard.py run --heavy [--cap-mb N] -- <command ...>` (same cap, admission and lock; exit 75 = refused).
 - **No worker cap; pace** (charter rule 8). Run as many workers at once as there are
   independent pieces and allowance to pay for them; a swarm is fine when the work splits
   cleanly (e.g. one free worker per product, page or prospect batch). Each writer gets

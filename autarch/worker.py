@@ -10,8 +10,11 @@ only for necessary heavier thinking.
   python autarch/worker.py --gemini [--model gemini-4-hydrogen-high] --title "..." --file brief.md
   python autarch/worker.py --zen [--model <id>] --title "..." --file brief.md
   python autarch/worker.py --claude-api [--model sonnet|haiku|opus] --title "..." --file brief.md
+  python autarch/worker.py --heavy [--cap-mb N] ...   a heavy media job (render, TTS, ffmpeg, Blender): see below
   python autarch/worker.py --usage          worker allowance and Claude API credit readings
   python autarch/worker.py --stop TARGET    stop a worker by run ID, PID or exact title (also cleans up dead runs)
+  python autarch/worker.py --wrap-up TARGET|all|clear [--reason "..."]   ask a worker (or all) to stop at its next
+                                            clean point and hand off; nothing is killed. `clear` removes the flags.
   python autarch/worker.py --results [N]    recent finished reports (default 10)
   python autarch/worker.py --free-models    the free OpenRouter models available right now
   python autarch/worker.py --zen-models     the free OpenCode Zen models right now, and which may run
@@ -28,6 +31,11 @@ list AND run through one of two routes: Responses-API models through the Codex C
 disabled. `--go` (OpenCode Go) is
 deliberately refused: Go can fall back to the pay-as-you-go balance. A Gemini worker runs Google's Antigravity agent on Kevin's Gemini plan (signed in once,
 paid AI-credit overages forced off) and refuses when 5% or less of its weekly allowance is left.
+Memory guard (memguard.py, after the Dec 8 freeze): every worker's whole process tree runs in a Windows Job Object
+with a memory cap (light 2 GB; heavy up to 5 GB, lowered to fit), below-normal CPU and low memory priority, and
+kill-on-close; when the worker ends for any reason the job is terminated, checked empty and swept for orphans.
+A worker starts only if available memory minus its cap stays >= guard.min_free_mb; only one heavy worker at a time
+(--heavy, or the title/brief mentions render/TTS/ffmpeg/Blender). Cap hits go into the report and guard.log.
 Long tasks: run it with the Bash tool's run_in_background and a description starting
 "Codex worker:", "Free worker:", "Gemini worker:" or "Claude API worker:".
 """
@@ -69,6 +77,7 @@ sys.path.insert(0, str(HERE))
 import discord  # noqa: E402
 import claude_api  # noqa: E402
 import feed  # noqa: E402
+import memguard  # noqa: E402
 import nowindow  # noqa: E402
 from clock import fmt_local  # noqa: E402
 from state_io import atomic_write  # noqa: E402
@@ -119,6 +128,7 @@ created, and anything you could not verify.
 Customer-facing text (listings, pages, guides, posts, emails, video scripts) follows docs/WRITING.md (no AI-sounding phrasing); check your text against its banned list before you finish.
 If you put anything live or start an open loop outside this repo (a new account, channel, listing, page, post, comment, submission for review, message awaiting a reply), add or update its row in ops/WATCHLIST.md before you finish (follow that file's format), and say so in your report.
 A very long job may stop at a clean point instead of running out of room. If you do, end your final report with a line `HANDOFF NOTE` followed by what is done, what is left and which files you touched; one continuation worker will pick it up from there. If the job is nearly finished, just finish it.
+Between steps (after each file you finish, each command, each page), check whether {root}\\autarch\\state\\wrapup\\ALL or {root}\\autarch\\state\\wrapup\\{run_id} exists. If either does, start nothing new: finish or undo only the step in hand, save your work to files, clean up as above, and end your report with `HANDOFF NOTE` and what is done, what is left and the files you touched.
 
 TASK
 """
@@ -621,6 +631,8 @@ class WorkerRun:
         self.registry = WORKERS / f"{run_id}.json"
         self.record = {"pid": os.getpid(), "title": title, "started": time.time(), "stop_protocol": 1}
         self.proc = None
+        self.job = self.lock = None     # the memory guard: every process this run starts lives in self.job
+        self.guard_result = None
 
     def register(self) -> None:
         _atomic_write(self.registry, json.dumps(self.record, ensure_ascii=False))
@@ -651,11 +663,33 @@ class WorkerRun:
             self.record["claude_estimate"] = estimate
         self.register()
 
+    def guard(self, a, brief: str) -> str | None:
+        """Memory admission and this run's Job Object. Returns the refusal reason, or None when admitted."""
+        heavy = bool(getattr(a, "heavy", False)) or memguard.looks_heavy(a.title, brief)
+        try:
+            self.job, self.lock = memguard.admit(f"worker {a.title}", heavy=heavy, cap_mb=getattr(a, "cap_mb", None))
+        except memguard.Refused as e:
+            return str(e)
+        self.record["guard"] = {"heavy": heavy, "cap_mb": self.job.cap_mb}
+        self.register()
+        return None
+
+    def end_guard(self) -> str:
+        """Terminate the run's job (everything the agent started, background processes included), check it is
+        empty, sweep for orphans, release the heavy lock. Idempotent. Returns a report line ("" if nothing to say)."""
+        if self.job is not None:
+            job, lock, self.job, self.lock = self.job, self.lock, None, None
+            self.guard_result = memguard.finish(job, lock)
+        note = (self.guard_result or {}).get("note")
+        return f"[guard] {note}." if note else ""
+
     def spawn(self, cmd, **kw):
         self.check_stop()
         if (ROOT / "STOP").exists():
             raise SystemExit("REFUSED: STOP is set.")
-        proc = self.proc = subprocess.Popen(cmd, **kw)
+        if self.job is None:
+            raise RuntimeError("no memory-guard job: WorkerRun.guard() must admit the run before it starts anything")
+        proc = self.proc = self.job.spawn(cmd, **kw)   # created suspended, put in the job, then resumed
 
         def watch_stop():
             while proc.poll() is None:
@@ -671,6 +705,11 @@ class WorkerRun:
         if self.proc is not None and self.proc.poll() is None:
             kill_tree(self.proc)
             self.proc.wait()
+        try:
+            self.end_guard()
+        except Exception as e:   # kill-on-close still ends the job when this process exits
+            print(f"[worker] memory guard cleanup failed: {e}", file=sys.stderr)
+        (WRAPUP / self.registry.stem).unlink(missing_ok=True)   # never ALL: that is cleared with --wrap-up clear
         try:
             if not self.stop_requested():
                 self.registry.unlink(missing_ok=True)
@@ -713,6 +752,44 @@ def spawn_detached(cmd: list[str]) -> int:
 
 def request_path(run_id: str) -> Path:
     return STATE / "tmp" / f"worker-{run_id}.json"
+
+
+WRAPUP = STATE / "wrapup"   # ALL or <run_id>: stop at the next clean point and hand off (see PREAMBLE)
+
+
+def preamble(run: "WorkerRun") -> str:
+    return PREAMBLE.format(root=ROOT, run_id=run.registry.stem)
+
+
+def wrap_up_requested(run_id: str) -> bool:
+    return (WRAPUP / "ALL").exists() or (WRAPUP / run_id).exists()
+
+
+def wrap_up(target: str, reason: str | None) -> int:
+    """Flag workers to wrap up at a clean point (nothing is killed): a run ID/PID/title, `all`, or `clear`."""
+    WRAPUP.mkdir(parents=True, exist_ok=True)
+    if target.lower() == "clear":
+        flags = list(WRAPUP.glob("*"))
+        for flag in flags:
+            flag.unlink(missing_ok=True)
+        print(f"Cleared {len(flags)} wrap-up flag(s).")
+        return 0
+    text = (reason or "wrap up requested by the principal") + "\n"
+    if target.lower() == "all":
+        _atomic_write(WRAPUP / "ALL", text)
+        print(f"Asked every worker to wrap up ({len(list(WORKERS.glob('*.json')))} registered).")
+        return 0
+    matches = stop_matches(target)
+    if len(matches) != 1:
+        print(f"REFUSED: {target!r} matches {len(matches)} workers; use a run ID." if matches
+              else f"No worker registration matches {target!r}.")
+        for path, row in matches:
+            print(f"  {path.stem} | PID {row['pid']} | {row['title']}")
+        return 2
+    path, row = matches[0]
+    _atomic_write(WRAPUP / path.stem, text)
+    print(f"Asked {path.stem} | PID {row['pid']} | {row['title']} to wrap up.")
+    return 0
 
 
 def stop_path(run_id: str) -> Path:
@@ -912,7 +989,7 @@ def run_detached(run_id: str) -> int:
     run = WorkerRun(run_id, a.title)
     out, err = io.StringIO(), io.StringIO()
     rc = 1
-    handoff_line = ""
+    handoff_line = guard_line = ""
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
             WORKERS.mkdir(parents=True, exist_ok=True)
@@ -920,8 +997,16 @@ def run_detached(run_id: str) -> int:
             run.check_stop()
             if (ROOT / "STOP").exists():
                 raise SystemExit("REFUSED: STOP is set.")
-            rc = perform(a, a.brief, run)
-            if rc == 0 and not run.stop_requested():
+            refusal = run.guard(a, a.brief)
+            if refusal:
+                print(f"REFUSED (memory guard): {refusal}")
+                rc = 4
+            else:
+                rc = perform(a, a.brief, run)
+            guard_line = run.end_guard()   # before any continuation starts, so it can take the heavy lock
+            if rc == 0 and wrap_up_requested(run_id):
+                handoff_line = "[handoff] Wrapped up on request; continuation not started."
+            elif rc == 0 and not run.stop_requested():
                 try:
                     handoff_line = continue_after_handoff(a, run_id, out.getvalue().partition("\n[usage] ")[0])
                 except Exception as e:  # a failed handoff must never lose the finished report
@@ -935,16 +1020,22 @@ def run_detached(run_id: str) -> int:
             print(f"[worker] {type(e).__name__}: {e}", file=sys.stderr)
         finally:
             try:
+                try:
+                    guard_line = run.end_guard() or guard_line   # also after a crash or a stop
+                except Exception as e:
+                    print(f"[worker] memory guard cleanup failed: {e}", file=sys.stderr)
                 if run.stop_requested():
                     rc = 130
                     print(STOP_LINE)
                 RESULTS.mkdir(parents=True, exist_ok=True)
                 output, stderr = out.getvalue(), err.getvalue()
-                if handoff_line:
-                    head, sep, tail = output.partition("\n[usage] ")
-                    output = head.rstrip("\n") + "\n\n" + handoff_line + "\n" + (sep + tail if sep else "")
+                for line in (handoff_line, guard_line):
+                    if line:
+                        head, sep, tail = output.partition("\n[usage] ")
+                        output = head.rstrip("\n") + "\n\n" + line + "\n" + (sep + tail if sep else "")
                 _atomic_write(RESULTS / f"{run_id}.json", json.dumps({
                     "title": a.title, "finished": time.time(), "ok": rc == 0, "code": rc,
+                    "memory_cap_hit": bool((run.guard_result or {}).get("cap_hit")),
                     "report": output.rpartition("\n[usage] ")[0].rstrip()
                     if "\n[usage] " in output else (output or stderr).rstrip(),
                     "stdout": output, "stderr": stderr,
@@ -1012,6 +1103,9 @@ def main() -> int:
     ap.add_argument("--file")
     ap.add_argument("--usage", action="store_true")
     ap.add_argument("--stop", metavar="TARGET", help="stop or clean up one worker by run ID, PID or exact title")
+    ap.add_argument("--wrap-up", metavar="TARGET", help="ask a worker (run ID, PID, title) or `all` to stop at its "
+                                                        "next clean point and hand off; `clear` removes the flags")
+    ap.add_argument("--reason", help="why, for --wrap-up")
     ap.add_argument("--results", nargs="?", const=10, type=int, metavar="N", help="show recent finished workers")
     pool = ap.add_mutually_exclusive_group()
     pool.add_argument("--free", action="store_true", help="run on a free OpenRouter model")
@@ -1021,10 +1115,17 @@ def main() -> int:
     pool.add_argument("--go", action="store_true", help="OpenCode Go: refused (can fall back to paid balance)")
     pool.add_argument("--gemini", action="store_true", help="run on Kevin's Gemini plan (Antigravity CLI)")
     pool.add_argument("--claude-api", action="store_true", help="run on Kevin's free monthly Claude Console credits")
+    ap.add_argument("--heavy", action="store_true", help="heavy media job (render, TTS, ffmpeg, Blender): one at a "
+                                                         "time, memory cap up to guard.worker_job_memory_mb")
+    ap.add_argument("--cap-mb", type=int, help="memory cap for this worker's whole process tree, in MB")
     ap.add_argument("brief", nargs="*")
     a = ap.parse_args()
     if a.stop is not None:
         return stop_worker(a.stop)
+    if a.wrap_up is not None:
+        return wrap_up(a.wrap_up, a.reason)
+    if a.cap_mb is not None and a.cap_mb < 512:
+        ap.error("--cap-mb must be at least 512 (an agent needs room to run)")
     if a.effort == "max" and not a.claude_api:
         ap.error("--effort max is only supported by --claude-api")
     if a.results is not None:
@@ -1143,7 +1244,7 @@ def run_codex(cmd: list[str], brief: str, task: str, label: str, effort: str, ru
                      text=True, encoding="utf-8", errors="replace", env=env,
                      creationflags=subprocess.CREATE_NO_WINDOW)
     _record_worker_start(pool, started)
-    proc.stdin.write(PREAMBLE.format(root=ROOT) + brief)
+    proc.stdin.write(preamble(run) + brief)
     proc.stdin.close()
     err_tail: list[str] = []
     thread_id, failed, last_text, errors = None, False, "", []
@@ -1378,7 +1479,7 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
     try:
         tid, title = open_post(redact(a.title), f"Claude API {feed.model_name(model)}", a.effort or "default", redact(brief), run)
         with tempfile.TemporaryDirectory(prefix="claude-api-", dir=STATE / "tmp", ignore_cleanup_errors=True) as temp:
-            prompt = (PREAMBLE.format(root=ROOT) + redact(brief) + "\n\n"
+            prompt = (preamble(run) + redact(brief) + "\n\n"
                       "Never access secrets/anthropic_api_key.txt, inspect Claude's process environment, "
                       "or start another model or API client. Do not pass credentials in tool arguments or outputs.")
             args = claude_api.child_command(executable, model, a.effort, cap)
@@ -1573,7 +1674,7 @@ def run_gemini(a, brief: str, run: WorkerRun) -> int:
     proc = run.spawn(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                      text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
     _record_worker_start("gemini", started)
-    prompt = PREAMBLE.format(root=ROOT) + brief + GEMINI_NOTE
+    prompt = preamble(run) + brief + GEMINI_NOTE
     proc.stdin.write(json.dumps({"event": "user", "message": {"content": prompt}}) + "\n")
     proc.stdin.close()
     err_tail: list[str] = []
@@ -1689,7 +1790,7 @@ def run_opencode(cmd: list[str], env: dict, brief: str, task: str, label: str, t
     attempt, rc, err = 0, 1, ""
     state = {"limited": False, "timeout": False}
     while True:
-        this_cmd, stdin_text = cmd, PREAMBLE.format(root=ROOT) + brief
+        this_cmd, stdin_text = cmd, preamble(run) + brief
         if attempt:
             if session:
                 this_cmd, stdin_text = cmd[:-1] + ["--session", session, CONTINUE_NOTE], ""

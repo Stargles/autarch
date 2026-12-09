@@ -183,7 +183,9 @@ class Feed:
         if len(brief) > 3300:
             brief = brief[:3300].rstrip() + " …"
         a = {"thread": None, "desc": f"{'↳ ' if nested else ''}{desc}", "start": time.time(),
-             "bg": bool(inp.get("run_in_background")), "type": inp.get("subagent_type") or "general-purpose",
+             # Agents run in the background unless the call says otherwise; a foreground default closed the
+             # post at the launch acknowledgement, so Kevin never saw running agents (Dec 8).
+             "bg": inp.get("run_in_background") is not False, "type": inp.get("subagent_type") or "general-purpose",
              "model": MODEL_ALIASES.get(inp.get("model") or "", inp.get("model") or self.model),
              "effort": inp.get("effort") or self.effort, "session": self.session(),
              "brief": brief, "observed": False}

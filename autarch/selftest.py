@@ -956,6 +956,14 @@ def check_handoffs(tmp: Path) -> None:
     assert worker.handoff_note("All done.") is None and worker.handoff_note("x\nHANDOFF NOTE\nshort") is None
     assert worker.handoff_note(report) == "Done: step one. Left: step two. Files: a.py"
     assert "HANDOFF NOTE" in worker.PREAMBLE and "continuation worker" in worker.PREAMBLE
+    # Graceful wrap-up (Dec 9): the preamble names the run's flag file, and a flag means no continuation.
+    text = worker.preamble(type("Run", (), {"registry": Path("x") / "abc123.json"})())
+    assert "\\autarch\\state\\wrapup\\ALL" in text and "\\wrapup\\abc123 exists" in text
+    with patch.object(worker, "WRAPUP", tmp / "wrapup"):
+        (tmp / "wrapup").mkdir()
+        assert not worker.wrap_up_requested("abc123")
+        assert worker.wrap_up("all", "test") == 0 and worker.wrap_up_requested("abc123")
+        assert worker.wrap_up("clear", None) == 0 and not worker.wrap_up_requested("abc123")
     assert "HANDOFF NOTE" in worker.CLAUDE_REMINDER and "just finish normally" in worker.CLAUDE_REMINDER
 
     def spawn(cmd):
@@ -1703,6 +1711,232 @@ def check_no_new_consoles(tmp: Path) -> None:
             pass
         rmtree_force(base)
 
+# ------------------------------------------------------------------------------------------------------------
+# Memory guard. On 2026-12-08 a budget-stopped worker's background render outlived it and froze Kevin's PC (97%
+# memory). Every worker tree and every `memguard.py run` now lives in a capped Job Object; admission is by free
+# memory; one heavy job at a time; Kevin rejected any percentage-based killer.
+
+MEMGUARD_ALLOC = ("import sys\nchunks = []\ntry:\n    while len(chunks) < 40:\n"
+                  "        chunks.append(bytearray(50 * 1024 * 1024))\nexcept MemoryError:\n    sys.exit(3)\n")
+
+
+def check_memguard(tmp: Path) -> None:
+    import ast
+    import health
+    import memguard as mg
+    import worker
+    from argparse import Namespace
+
+    if sys.platform != "win32":
+        return
+    state = tmp / "memguard"
+    (state / "tmp").mkdir(parents=True)
+    log = state / "guard.log"
+    cfg = dict(mg.DEFAULTS)
+    MB = mg.MB
+
+    # 1. Admission for given available-memory readings: light needs cap + 2048 MB free, heavy is lowered to fit
+    #    (never below 2048), a running heavy job's headroom counts as used, and the refusal says how much is free.
+    assert mg.plan_cap(False, 4096, cfg) == 2048
+    assert mg.plan_cap(True, 9000, cfg) == 5120 and mg.plan_cap(True, 6000, cfg) == 3952
+    assert mg.plan_cap(True, 4096, cfg) == 2048 and mg.plan_cap(True, 9000, cfg, cap_mb=3000) == 3000
+    assert mg.plan_cap(False, 6000, cfg, cap_mb=1024, reserved_mb=2900) == 1024
+    for heavy, avail, reserved in ((False, 4095, 0), (True, 4095, 0), (False, 6000, 2000)):
+        try:
+            mg.plan_cap(heavy, avail, cfg, reserved_mb=reserved)
+            raise AssertionError(f"admitted heavy={heavy} at {avail} MB available, {reserved} MB reserved")
+        except mg.Refused as e:
+            assert f"only {avail} MB" in str(e), e
+    assert mg.looks_heavy("Lamplit ep 2: render the video") and mg.looks_heavy("x", "Kokoro TTS for ep 3")
+    assert not mg.looks_heavy("Check the rendered pages", "fix the listing")
+
+    # 2. One heavy job at a time (an OS lock: a second holder is refused with the first one's title).
+    lock_path = state / "heavy.lock"
+    with patch.object(mg, "HEAVY_LOCK", lock_path), patch.object(mg, "LOG", log):
+        first = mg.HeavyLock()
+        first.acquire({"pid": os.getpid(), "born": mg.created_at(os.getpid()), "title": "render A", "cap_mb": 4000,
+                       "used_mb": 1000})
+        assert mg.HeavyLock.holder()["title"] == "render A" and mg.reserved_mb() == 3000
+        try:
+            mg.HeavyLock().acquire({"pid": os.getpid(), "title": "render B"})
+            raise AssertionError("a second heavy job got the lock")
+        except mg.Refused as e:
+            assert "render A" in str(e), e
+        try:
+            mg.admit("worker render B", heavy=True, avail=20000)
+            raise AssertionError("admit() let a second heavy job start")
+        except mg.Refused:
+            pass
+        first.release()
+        assert mg.HeavyLock.holder() is None and mg.reserved_mb() == 0
+        job, lock = mg.admit("worker render B", heavy=True, avail=6000)
+        try:
+            assert job.cap_mb == 3952 and mg.HeavyLock.holder()["cap_mb"] == 3952
+        finally:
+            mg.finish(job, lock)
+        assert mg.HeavyLock.holder() is None
+        text = log.read_text(encoding="utf-8")
+        assert "REFUSE worker render B (heavy)" in text and "ADMIT worker render B (heavy): cap 3952 MB" in text, text
+
+    # 3. A real job: the limits are set at creation (cap, below-normal CPU, kill-on-close, no breakaway), a child
+    #    started through WorkerRun.spawn is inside it with low memory priority, a child allocating past the cap
+    #    is stopped by the cap while the system stays fine, and ending the run ends everything left in the job.
+    with patch.object(mg, "LOG", log):
+        before = mg.available_mb()
+        job = mg.Job(300, "selftest job")
+        try:
+            lim = job.limits().BasicLimitInformation
+            assert lim.LimitFlags & mg.LIMIT_JOB_MEMORY and lim.LimitFlags & mg.LIMIT_KILL_ON_JOB_CLOSE
+            assert lim.LimitFlags & mg.LIMIT_PRIORITY_CLASS and lim.PriorityClass == mg.BELOW_NORMAL
+            assert not lim.LimitFlags & (mg.LIMIT_BREAKAWAY_OK | mg.LIMIT_SILENT_BREAKAWAY_OK)
+            assert job.limits().JobMemoryLimit == 300 * MB
+            hog = job.spawn([sys.executable, "-c", MEMGUARD_ALLOC], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+            assert hog.wait(60) == 3, "a child allocated 2 GB inside a 300 MB job"
+            assert mg.available_mb() > before - 1000
+            for _ in range(20):   # the cap message arrives on the job's completion port
+                if job.cap_hit:
+                    break
+                time.sleep(0.1)
+            assert job.cap_hit and 250 <= job.peak_mb() <= 360, (job.cap_hit, job.peak_mb())
+            blas = "import os, sys; sys.exit(int(os.environ['OPENBLAS_NUM_THREADS']))"
+            assert job.spawn([sys.executable, "-c", blas], creationflags=NO_WINDOW).wait(30) == 2
+            assert job.spawn([sys.executable, "-c", blas], env=dict(os.environ, OPENBLAS_NUM_THREADS="5"),
+                             creationflags=NO_WINDOW).wait(30) == 5
+            run = worker.WorkerRun("c" * 32, "Guard check")
+            run.job = job
+            with patch.object(worker, "ROOT", tmp / "no-stop-here"), patch.object(worker, "STATE", state):
+                sleeper = run.spawn([sys.executable, "-c", "import time; time.sleep(60)"], creationflags=NO_WINDOW)
+                assert sleeper.pid in job.pids(), "WorkerRun.spawn started a process outside the job"
+                assert mg.memory_priority(sleeper.pid) == mg.MEMORY_PRIORITY_LOW
+                line = run.end_guard()   # the agent "finished" but left a background process
+            assert sleeper.poll() is not None and run.job is None, "ending the run left its process running"
+            assert "memory cap hit" in line and "ended with the job" in line, line
+            assert run.end_guard() == line   # idempotent
+        finally:
+            if not job._closed:
+                mg.finish(job)
+        try:
+            worker.WorkerRun("d" * 32, "x").spawn(["x"], creationflags=NO_WINDOW)
+            raise AssertionError("WorkerRun.spawn started a process with no memory-guard job")
+        except RuntimeError:
+            pass
+
+    # 4. The standalone runner: same cap, the child's exit code back, "memory cap hit" printed.
+    err = io.StringIO()
+    with patch.object(mg, "LOG", log), patch.object(mg, "ROOT", tmp / "no-stop-here"), \
+            patch.object(mg, "available_mb", return_value=100000), patch("sys.stderr", err):
+        rc = mg.main(["run", "--cap-mb", "300", "--title", "selftest hog", "--", sys.executable, "-c", MEMGUARD_ALLOC])
+        assert rc == 3 and "memory cap hit" in err.getvalue(), (rc, err.getvalue())
+        assert mg.main(["run", "--", sys.executable, "-c", "raise SystemExit(7)"]) == 7
+    with patch.object(mg, "LOG", log), patch.object(mg, "ROOT", tmp / "no-stop-here"), \
+            patch.object(mg, "available_mb", return_value=3000), patch("sys.stderr", err):
+        assert mg.main(["run", "--", sys.executable, "-c", "0"]) == mg.REFUSED_EXIT and "REFUSED" in err.getvalue()
+
+    # 5. Workers: --heavy or a render/TTS brief asks for a heavy job, a refusal never starts the agent and is
+    #    reported, and the guard line lands in the result.
+    with patch.object(mg, "admit", side_effect=mg.Refused("only 1000 MB of memory is available")) as admit:
+        run = worker.WorkerRun("e" * 32, "Render ep 2")
+        with patch.object(worker, "WORKERS", state / "workers"), patch.object(worker, "STATE", state):
+            (state / "workers").mkdir(exist_ok=True)
+            assert "1000 MB" in run.guard(Namespace(title="Render ep 2", cap_mb=None), "brief")
+            assert admit.call_args.kwargs == {"heavy": True, "cap_mb": None}
+            run.guard(Namespace(title="Fix a page", heavy=False, cap_mb=1024), "edit the html")
+            assert admit.call_args.kwargs == {"heavy": False, "cap_mb": 1024}
+        req = dict(title="Render ep 2", brief="render it", heavy=True, cap_mb=None, claude_api=False, zen=False,
+                   free=False, gemini=False, model=None, effort=None)
+        (state / "tmp" / f"worker-{'f' * 32}.json").write_text(json.dumps(req), encoding="utf-8")
+        with (patch.object(worker, "WORKERS", state / "workers"), patch.object(worker, "STATE", state),
+              patch.object(worker, "RESULTS", state / "results"), patch.object(worker, "ROOT", tmp / "no-stop-here"),
+              patch.object(worker.nowindow, "install"), patch.object(worker, "perform") as perform):
+            assert worker.run_detached("f" * 32) == 4
+            perform.assert_not_called()
+            row = json.loads((state / "results" / f"{'f' * 32}.json").read_text(encoding="utf-8"))
+            assert "REFUSED (memory guard): only 1000 MB" in row["report"] and row["memory_cap_hit"] is False, row
+
+    # 5b. The Dec 8 failure: the agent exits by itself (budget hit) and leaves a background process behind. The
+    #     worker's end must end it too, and the report must say so.
+    left = state / "left.pid"
+    agent = ("import subprocess, sys\n"
+             "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], creationflags=0x08000000)\n"
+             f"open({str(left)!r}, 'w').write(str(p.pid))\n")
+
+    import _winapi
+    handles = []
+
+    def perform(a, brief, run):
+        assert run.spawn([sys.executable, "-c", agent], creationflags=NO_WINDOW).wait(30) == 0
+        handles.append(_winapi.OpenProcess(_winapi.SYNCHRONIZE, False, int(left.read_text(encoding="utf-8"))))
+        assert _winapi.WaitForSingleObject(handles[0], 0) == _winapi.WAIT_TIMEOUT   # still running
+        print("Agent done (budget reached).")
+        return 1
+
+    req = dict(req, title="Agent leaves a render behind", brief="write the file", heavy=False)
+    (state / "tmp" / f"worker-{'9' * 32}.json").write_text(json.dumps(req), encoding="utf-8")
+    with (patch.object(worker, "WORKERS", state / "workers"), patch.object(worker, "STATE", state),
+          patch.object(worker, "RESULTS", state / "results"), patch.object(worker, "ROOT", tmp / "no-stop-here"),
+          patch.object(worker.nowindow, "install"), patch.object(worker, "perform", side_effect=perform),
+          patch.object(mg, "LOG", log), patch.object(mg, "available_mb", return_value=100000)):
+        assert worker.run_detached("9" * 32) == 1
+    assert handles, "the fake agent did not start: " + (state / "results" / f"{'9' * 32}.json").read_text("utf-8")
+    try:
+        assert _winapi.WaitForSingleObject(handles[0], 5000) == _winapi.WAIT_OBJECT_0, \
+            "the agent's background process outlived the worker"
+    finally:
+        _winapi.CloseHandle(handles[0])
+    row = json.loads((state / "results" / f"{'9' * 32}.json").read_text(encoding="utf-8"))
+    assert "[guard] 1 process(es) still running at the end were ended with the job (python.exe)" in row["report"], row
+
+    # 6. Orphan sweep: a live process whose parent was in the job but which is not, is killed (and its children);
+    #    a child of a PID that is alive again (reused by someone else) or born before the parent joined is not.
+    import process_guard as pg
+    P = pg.Process
+    table = {200: P(200, 100, "ffmpeg.exe"), 300: P(300, 101, "notepad.exe"), 101: P(101, 4, "explorer.exe"),
+             400: P(400, 100, "old.exe"), 500: P(500, 200, "python.exe")}
+    born = {200: 50.0, 300: 60.0, 400: 5.0, 500: 70.0}
+    killed = []
+    with patch.object(pg, "snapshot", side_effect=lambda: {p: r for p, r in table.items() if p not in killed}), \
+            patch.object(mg, "created_at", side_effect=born.get), \
+            patch.object(mg, "kill_pid", side_effect=lambda pid: killed.append(pid) or True):
+        got = mg.sweep_orphans({100: 40.0, 101: 40.0})
+    assert sorted(p for p, _ in got) == [200, 500] and sorted(killed) == [200, 500], got
+
+    # 7. health.py reports cap hits, orphans and survivors from guard.log, not routine admissions.
+    lines = ["[2026-12-09T01:00:00Z] ADMIT worker x (light): cap 2048 MB, 6000 MB available",
+             "[2026-12-09T01:00:01Z] CAP-HIT worker x: the job reached its 2048 MB memory cap",
+             "[2026-12-09T01:00:02Z] ORPHAN worker x: killed 1 orphan process(es) outside the job: ffmpeg.exe",
+             "[2026-12-09T01:00:03Z] STUCK worker x: 1 process(es) still in the job after termination: 9"]
+    got = [(p, m.split(":")[0]) for p, _, m in health.guard_events(lines)]
+    assert got == [(2, "Memory cap hit"), (1, "Orphaned processes found and killed after a guarded job"),
+                   (0, "Processes survived the end of a guarded job")], got
+    assert "guard.log" in health.LOGS
+
+    # 8. Nothing kills by a system-wide memory percentage, and the guard kills only in its own job's end
+    #    (Kevin, 2026-12-08: an idle PC sits at 70-76%, so a percent threshold would fire constantly).
+    kills = {"TerminateJobObject": {"terminate"}, "kill_pid": {"sweep_orphans"}, "TerminateProcess": {"kill_pid"}}
+    found = set()
+    for path in sorted(HERE.glob("*.py")):
+        if path.name == "selftest.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                assert node.attr not in ("dwMemoryLoad", "memory_percent", "percent"), \
+                    f"{path.name}:{node.lineno} reads a memory percentage"
+            if isinstance(node, ast.Name):
+                assert node.id != "virtual_memory", f"{path.name}:{node.lineno} reads psutil memory percentages"
+        if path.name == "memguard.py":
+            for fn in ast.walk(tree):
+                if isinstance(fn, ast.FunctionDef):
+                    for call in ast.walk(fn):
+                        if isinstance(call, ast.Call):
+                            name = getattr(call.func, "id", None) or getattr(call.func, "attr", None)
+                            if name in kills:
+                                assert fn.name in kills[name], f"memguard.{fn.name} calls {name}"
+                                found.add(name)
+    assert found == set(kills), found
+
+
 def check_opencode_retry() -> bool:
     """Transient-network classifier and the 100-character thread-name limit."""
     sys.path.insert(0, str(HERE))
@@ -1751,6 +1985,7 @@ def main() -> int:
             check_handoffs(tmp)
             check_handoff_reminders(tmp)
             check_worker_stop(tmp)
+            check_memguard(tmp)
             check_public_sync(tmp)
             check_windowless_guard(tmp)
             check_nowindow(tmp)

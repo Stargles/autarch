@@ -26,7 +26,7 @@ from process_guard import scan
 
 HERE = Path(__file__).resolve().parent
 STATE = HERE / "state"
-LOGS = ("watchdog.log", "runner.err.log", "run.log")
+LOGS = ("watchdog.log", "runner.err.log", "run.log", "guard.log")
 DAY = 86400
 MAX_SCAN = 4 * 1024 * 1024
 STAMP = re.compile(r"^\[?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))\]?\s+")
@@ -169,9 +169,33 @@ def run_events(lines):
             yield 4, at, f"Runner pausing{duration}"
 
 
+GUARD_EVENT = re.compile(r"(CAP-HIT|ORPHAN|STUCK|LEFTOVER|ERROR) (.*)")
+
+
+def guard_events(lines):
+    """memguard.py's guard.log: a job that hit its memory cap, orphans killed after a job, processes that
+    survived a job's termination, background work a job's end had to stop. Admissions/refusals are routine."""
+    for line in lines:
+        at, msg = stamped(line)
+        match = GUARD_EVENT.fullmatch(msg.strip())
+        if not match:
+            continue
+        kind, text = match[1], match[2][:220]
+        if kind == "STUCK":
+            yield 0, at, f"Processes survived the end of a guarded job: {text}"
+        elif kind == "ORPHAN":
+            yield 1, at, f"Orphaned processes found and killed after a guarded job: {text}"
+        elif kind == "CAP-HIT":
+            yield 2, at, f"Memory cap hit: {text}"
+        elif kind == "ERROR":
+            yield 2, at, f"Memory guard error: {text}"
+        else:
+            yield 4, at, f"Background processes ended with their job: {text}"
+
+
 def log_events(state, marker, now, all_logs, add):
     offsets = {}
-    for name, parse in zip(LOGS, (watchdog_events, stderr_events, run_events)):
+    for name, parse in zip(LOGS, (watchdog_events, stderr_events, run_events, guard_events)):
         saved = None if all_logs else marker.get("logs", {}).get(name)
         try:
             lines, mtime, cursor, resumed, limited = read_log(state / name, saved)
