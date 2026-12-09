@@ -71,3 +71,11 @@ The full record is on a private git branch (not part of this public copy).
 - Clicks in Kevin's signed-in browsers (OAuth consent etc.) are ours via desktop control, not a task for him.
 - Claude API workers run `--bare` with no WebSearch/WebFetch: research briefs on that pool fail (search engines block
   scraping). Give research to a pool with search, or fix the tool list first.
+
+## 2026-12-08: a worker's orphaned render froze Kevin's PC (docs/incidents/2026-12-08-memory-freeze.md)
+- A fix for one incident must generalize to the class: "a worker can never harm the machine" (memory, CPU, windows,
+  disk), not just the symptom seen last time.
+- When an agent ends for any reason, everything it started must die with it (Job Objects), and a per-run-budget
+  failure is an alarm, not a line in the results.
+- Never put a multi-hour CPU job on a small per-run-capped pool, and never run heavy renders while Kevin is using the
+  PC if they can wait for his offline hours.
