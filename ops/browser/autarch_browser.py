@@ -6,7 +6,7 @@ Edge is started as a normal browser with a remote-debugging port, not launched b
 framework, so sites see an ordinary browser; Autarch attaches with Playwright's connect_over_cdp.
 
 Commands:
-    python ops/browser/autarch_browser.py start [URL ...] [--headless]
+    python ops/browser/autarch_browser.py start [URL ...] [--headless] [--no-memory-tuning]
     python ops/browser/autarch_browser.py status
     python ops/browser/autarch_browser.py quit              # alias: stop. Graceful: closes every page over
                                                             # CDP, asks Edge to close, waits up to 10 s, and
@@ -22,6 +22,9 @@ Commands:
 
 Start visible for real sites; Reddit and others block headless Edge. Headless only for local or example pages.
 Headless is opt-in: `start --headless` or environment variable AUTARCH_BROWSER_HEADLESS=1 (used by page()).
+
+Visible-launch memory tuning can be disabled on a fresh launch with --no-memory-tuning or
+AUTARCH_BROWSER_NO_MEMORY_TUNING=1 (also works when page() starts Edge).
 
 In scripts:
     from autarch_browser import page
@@ -112,7 +115,7 @@ def _connect(pw):
              "Run `python ops/browser/autarch_browser.py stop` and start again.")
 
 
-def start(urls: list[str] | None = None, headless: bool = False) -> None:
+def start(urls: list[str] | None = None, headless: bool = False, *, standard_memory: bool = False) -> None:
     if running():
         if urls:
             with page() as p:
@@ -140,6 +143,10 @@ def start(urls: list[str] | None = None, headless: bool = False) -> None:
             "--disable-background-mode", "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
             "--disable-session-crashed-bubble", "--hide-crash-restore-bubble"]
+    # Software rendering lowered private memory in visible worker sessions (see MEMORY.md).
+    memory_tuning_disabled = standard_memory or os.environ.get("AUTARCH_BROWSER_NO_MEMORY_TUNING", "").strip() == "1"
+    if not headless and not memory_tuning_disabled:
+        args.append("--disable-gpu")
     if headless:
         args.append("--headless=new")
     proc = subprocess.Popen(args + (urls or ["about:blank"]), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -269,6 +276,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start"); s.add_argument("urls", nargs="*"); s.add_argument("--headless", action="store_true")
+    s.add_argument("--no-memory-tuning", action="store_true", help="use the original options on a fresh launch")
     sub.add_parser("status")
     sub.add_parser("stop", aliases=["quit"], help="graceful quit (see docstring)")
     g =sub.add_parser("goto"); g.add_argument("url"); g.add_argument("--shot"); g.add_argument("--text", action="store_true")
@@ -280,7 +288,7 @@ def main() -> None:
     a = ap.parse_args()
 
     if a.cmd == "start":
-        start(a.urls, a.headless)
+        start(a.urls, a.headless, standard_memory=a.no_memory_tuning)
         print(f"Edge running with Autarch profile on port {PORT}")
     elif a.cmd == "status":
         print("running" if running() else "not running")
