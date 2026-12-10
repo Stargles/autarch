@@ -365,7 +365,8 @@ def scan_payload(data, name, deny, budget, depth=0):
 def bundle(root, paths, deny):
     if not paths:
         return b""
-    output, names, input_budget, expanded_budget = io.BytesIO(), set(), INPUT_LIMIT, [INPUT_LIMIT]
+    output, names, entries = io.BytesIO(), set(), {}
+    input_budget, expanded_budget = INPUT_LIMIT, [INPUT_LIMIT]
 
     def add(value, name):
         nonlocal input_budget
@@ -383,14 +384,20 @@ def bundle(root, paths, deny):
         data = read_checked(path, info, input_budget)
         input_budget -= len(data)
         scan_payload(data, name, deny, expanded_budget)
-        out.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+        entries[name] = data
 
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as out:
-        for value in paths:
-            path, _ = local_input(root, value)
-            add(path, path.name)
-    if not names:
+    for value in paths:
+        path, _ = local_input(root, value)
+        add(path, path.name)
+    if not entries:
         raise MuseError("No files were found in the attachments.")
+    with zipfile.ZipFile(output, "w") as out:
+        for name in sorted(entries):
+            # A string passed to writestr uses the current time, changing the digest.
+            entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            entry.create_system = 3  # ZIP's Unix host ID for the mode bits.
+            entry.external_attr = (stat.S_IFREG | 0o600) << 16
+            out.writestr(entry, entries[name], compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
     return output.getvalue()
 
 

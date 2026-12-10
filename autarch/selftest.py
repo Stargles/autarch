@@ -2815,11 +2815,18 @@ def check_muse(tmp: Path) -> None:
         else:
             raise AssertionError("Muse accepted a protected or credential-bearing input")
     assert "C:\\" in muse.build_body(r"Read C:\test", "", deny, allow_paths=True)
-    zipped = muse.bundle(test, [hello], deny)
+    other = test / "another.txt"
+    other.write_bytes(b"Second attachment.\n")
+    with patch.object(zipfile.time, "localtime", return_value=(2026, 12, 10, 1, 0, 0)) as clock:
+        zipped = muse.bundle(test, [hello, other], deny)
+        clock.return_value = (2026, 12, 10, 2, 0, 0)
+        os.utime(hello, (1_700_000_000, 1_700_000_000))
+        assert muse.bundle(test, [other, hello], deny) == zipped, "duplicate sends need a stable archive digest"
+        clock.assert_not_called()
     with zipfile.ZipFile(io.BytesIO(zipped)) as archive:
-        assert archive.namelist() == ["hello.txt"]
+        assert archive.namelist() == ["another.txt", "hello.txt"]
+        assert archive.read("another.txt") == b"Second attachment.\n"
         assert archive.read("hello.txt") == b"Hello from Autarch.\n"
-    assert muse.bundle(test, [hello], deny) == zipped, "duplicate sends need a stable archive digest"
     assert muse.delivery(len(zipped), len(zipped)) == "email"
     assert muse.delivery(len(zipped), len(zipped) - 1) == "drive"
     archived = test / "input.zip"
