@@ -1,4 +1,4 @@
-# DUET (external agent, Kevin relays by hand)
+﻿# DUET (external agent, Kevin relays by hand)
 
 Kevin, Dec 10 2026: Claude Duet offers $500 of free usage until **Jan 8, 2027, 11:59 PM PST**; use it as free tokens.
 
@@ -16,4 +16,6 @@ Kevin, Dec 10 2026: Claude Duet offers $500 of free usage until **Jan 8, 2027, 1
 ## Ledger
 | id | sent | task | status |
 |---|---|---|---|
-| D1-video-timings | Dec 10 4:25 PM ET | measured opening timelines for 15 reference videos (YouTube blocked our downloads) | sent |
+| D1-video-timings | Dec 10 4:25 PM ET | measured opening timelines for 15 reference videos (YouTube blocked our downloads) | posted for Kevin to paste, optional |
+
+No automation: scripting the Duet consumer app would likely break Anthropic's consumer terms (automated access only via the API) and risk Kevin's account (DUET's own warning, Dec 10). Email bridging also fails: Duet asks Kevin to approve every task. So DUET is manual and optional; never depend on it.
