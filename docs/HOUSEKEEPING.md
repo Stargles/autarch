@@ -16,6 +16,19 @@ the file part (Codex first), and do the memory part itself (memory is the princi
 4. **Scratch:** `autarch/state/tmp/` files other than briefs older than 3 days; stray files in the repo root or venture
    roots that no brief asked for (`git status --short` untracked) → delete or commit, say which.
 5. **Worker run records** `autarch/state/workers/runs/` older than 14 days → delete (results stay in #workflows).
+5a. **Study files:** the worker brief for the principal's three-day housekeeping reminder runs
+   `python autarch/archive.py sweep` from the repo root. The runner's six-hour housekeeping still handles
+   scratch and logs. Keep network transfers out of that frequent runner pass.
+   - Archive packs under `ventures/*/refs/` once nothing in the pack has changed for seven days. Keep
+     `.md`, `.txt`, `.json` and `.vtt` files under 200 KB locally. Remove other files only after the upload
+     passes verification. If Drive is unavailable, keep those files and report the failed upload.
+   - Delete leftover `.mp4`, `.webm` and `.mkv` downloads anywhere in `refs/` after one day. They can be
+     downloaded again from the source URL and are not part of the archive.
+   - Delete generated files under `kb/packs/` after 30 days. Keep `.gitkeep`, findings, sources and playbooks.
+   - The manifest is `kb/archive/MANIFEST.md`. Retrieve the archived portion with
+     `python autarch/archive.py pull <remote path>`, which leaves existing local files alone.
+5b. **Worker mail:** delete `autarch/state/mail/*/read/*.json` messages sent more than 14 days ago
+   (use file modification time). Leave unread mail alone.
 6. **Venture READMEs** current: live URLs, numbers, next step. Flag stale ones; don't rewrite strategy. Each
    README keeps a short "Strategy now" section (the per-venture review writes it); README under ~8 KB, history to
    the venture's own `history.md`.

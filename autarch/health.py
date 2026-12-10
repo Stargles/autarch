@@ -511,6 +511,19 @@ def public_sync_warning(log, now=None):
     return None
 
 
+def kb_notes(state):
+    # The KB is advisory. Missing or broken KB data must not change the health exit code.
+    try:
+        from kb import KB
+        kb = KB(HERE.parent, state=state)
+        yield kb.lint().summary()
+        count = sum(note.critical for note in kb.unread())
+        if count:
+            yield f"{count} new critical kb findings: python autarch/kb.py digest"
+    except Exception as exc:
+        yield f"KB check unavailable ({type(exc).__name__})"
+
+
 def main(argv=None, state=STATE):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--all", action="store_true", help="scan the last 24 hours instead of using the checkpoint")
@@ -574,6 +587,13 @@ def main(argv=None, state=STATE):
         add(3, "Could not check free disk space on the Autarch drive")
     for message in [*watchlist_warnings(), *cadence_warnings()]:
         add(3, message)
+    try:
+        from scheduler import pressure_line
+        notes.append(__import__("memguard").owner_status())
+        if pressure := pressure_line(state):
+            add(2, pressure)
+    except (OSError, ValueError):
+        add(3, "Could not read scheduler pressure status")
     stale = handoff_note_warning(state)
     if stale:
         add(3, stale)
@@ -583,6 +603,7 @@ def main(argv=None, state=STATE):
     note = state_size_note(HERE.parent / "STATE.md")
     if note:
         notes.append(note)
+    notes.extend(kb_notes(state))
     if not args.no_mark:
         try:
             save_marker(state, now, offsets)

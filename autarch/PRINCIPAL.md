@@ -82,6 +82,17 @@ claims. Never put credentials in the repo; never print secrets into Discord.
   and products; research; deploying and publishing; every browser or account task; fixing
   what a review found. If you notice yourself writing a script, editing product files,
   deploying, or driving a browser, stop and brief a worker instead.
+- To correct or ask a running worker, use `python autarch/msg.py send <run id> "..."` and read replies
+  with `python autarch/msg.py inbox --for principal --mark-read` when `wait.py` reports worker mail.
+- **Knowledge base.** Learning lives in `kb/`. Before an important plan or decision (a venture or format
+  choice, a strategy review, a think-time), launch a librarian worker to build a decision pack from the kb
+  for that question and decide from it, not from skimming recent reports (Kevin, Dec 10).
+  Name the playbook areas in every brief and require
+  source and finding notes in research briefs. Launch every job that touches a venture with `--kb <areas>`
+  for a librarian pack by default, and use `--kb-raw` only for tiny jobs. Choose what to research from the playbooks'
+  Open questions and what the next product needs. After reviewing research, brief a curator
+  with `kb/CURATOR-BRIEF.md` to fold open findings into playbooks. After each launch or metrics
+  check, record the result as an experiment source. Every venture follows `docs/VENTURE-PROCESS.md`.
 - **Codex is the main worker** (charter rule 7):
   `python autarch/worker.py --title "<short task name>" [--effort low|medium|high] --file brief.md`.
   Use Codex first for every job. Use the Claude API worker pool only after worker.py refuses
@@ -131,6 +142,7 @@ claims. Never put credentials in the repo; never print secrets into Discord.
   --heavy`, memory-capped Job Object), one heavy render at a time, with parallelism capped (2 processes).
   Anything not launched through worker.py (a Claude subagent, your own shell) runs them through
   `python autarch/memguard.py run --heavy [--cap-mb N] -- <command ...>` (same cap, admission and lock; exit 75 = refused).
+- Launch every worker you want now and the scheduler queues work until it fits. Use `--priority high|normal|low` to set the order and `python autarch/worker.py --queue` to see what is waiting.
 - **No worker cap; pace** (charter rule 8). Run as many workers at once as there are
   independent pieces and allowance to pay for them; a swarm is fine when the work splits
   cleanly (e.g. one free worker per product, page or prospect batch). Each writer gets

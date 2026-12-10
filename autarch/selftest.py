@@ -18,6 +18,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,7 +26,7 @@ import tempfile
 import textwrap
 import time
 import traceback
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -436,7 +437,7 @@ def check_reminders(tmp: Path) -> None:
           patch.object(run.feed, "Feed"), patch.object(run, "log") as log,
           patch.object(run, "notify"), patch.object(wait, "STATE", state),
           patch.object(wait, "ROOT", tmp), patch.object(wait, "utc_now", return_value=later),
-          patch.object(wait, "workers", return_value=set()), patch.object(sys, "argv", ["wait.py"])):
+          patch.object(wait, "workers", return_value={}), patch.object(sys, "argv", ["wait.py"])):
         for mode in ("working", "sleeping", "fresh sleep", "paused"):
             with patch.object(remind, "utc_now", return_value=at):
                 rid = cli("add", "+2m", f"check {mode}").split()[1]
@@ -938,6 +939,72 @@ def check_claude_wrapper(tmp: Path) -> None:
         assert meter.correct_run("s2", "1.00", "t.jsonl") == Decimal("1.00")
         assert meter.totals(today, today) == (cost + 1, 0, "")
         assert meter.UsageTally().snapshot(model, cfg["prices_per_mtok"]) is None
+
+
+def check_worker_mail(tmp: Path) -> None:
+    import msg
+    import wait
+    import worker
+
+    state = tmp / "mail-test"
+    registry = state / "workers"
+    registry.mkdir(parents=True)
+    run_id, sibling, finished = (c * 32 for c in "abc")
+    for who, pid, title, thread in ((run_id, 42, "mail test", "thread-a"),
+                                    (sibling, 43, "sibling", "thread-b"),
+                                    (finished, 44, "finished", "thread-c")):
+        (registry / f"{who}.json").write_text(json.dumps({
+            "pid": pid, "title": title, "started": 1, "pool": "codex", "thread_id": thread,
+        }), encoding="utf-8")
+    output, errors = io.StringIO(), io.StringIO()
+
+    def cli(*args):
+        output.seek(0)
+        output.truncate()
+        rc = msg.main(list(args))
+        return rc, output.getvalue()
+
+    with (patch.object(msg, "STATE", state), patch.object(worker, "ROOT", tmp),
+          patch.object(worker, "WORKERS", registry), patch.object(worker, "alive", side_effect=lambda pid: pid in (42, 43)),
+          patch.object(worker.discord, "post_to") as post, patch.dict(os.environ, {msg.RUN_ID_ENV: "principal"}),
+          redirect_stdout(output), redirect_stderr(errors)):
+        rc, listed = cli("list")
+        assert rc == 0 and run_id in listed and "mail test | codex" in listed and finished not in listed
+        assert cli("send", "mail test", "first") == (0, f"Delivered to {run_id}.\n")
+        post.assert_called_once_with("thread-a", "✉ principal → this worker: first")
+        assert cli("send", "42", "second")[0] == 0
+        box = state / "mail" / run_id
+        paths = sorted(box.glob("*.json"))
+        record = json.loads(paths[0].read_text(encoding="utf-8"))
+        assert set(record) == {"from", "to", "at", "text"} and record["text"] == "first"
+        assert record["from"] == "principal" and record["to"] == run_id
+        rc, shown = cli("inbox", "--for", run_id)
+        assert rc == 0 and shown.index("principal: first") < shown.index("principal: second")
+        assert "EST" in shown or "EDT" in shown
+        assert sorted(box.glob("*.json")) == paths
+        with patch.dict(os.environ, {msg.RUN_ID_ENV: run_id}):
+            assert cli("inbox", "--mark-read") == (0, shown)
+            assert not list(box.glob("*.json")) and len(list((box / "read").glob("*.json"))) == 2
+            post.reset_mock()
+            assert cli("send", sibling, "compare notes")[0] == 0
+            post.assert_any_call("thread-a", f"✉ this worker → worker {sibling}: compare notes")
+            post.assert_any_call("thread-b", f"✉ worker {run_id} → this worker: compare notes")
+            post.side_effect = RuntimeError("Discord is unavailable")
+            assert cli("send", "principal", "got first and second")[0] == 0
+        with (patch.object(wait, "STATE", state), patch.object(wait, "ROOT", tmp),
+              patch.object(sys, "argv", ["wait.py", "1"]), patch.object(wait.time, "sleep") as sleep,
+              redirect_stdout(io.StringIO()) as printed):
+            assert wait.main() == 0 and "1 message(s) from workers:" in printed.getvalue()
+            sleep.assert_not_called()
+        rc, shown = cli("inbox", "--for", "principal", "--mark-read")
+        assert rc == 0 and f"{run_id}: got first and second" in shown and msg.notice(state) is None
+        assert "Discord mirror failed" in errors.getvalue()
+        assert cli("send", "unknown", "no")[0] == cli("send", finished, "no")[0] == 2
+        assert "unknown or finished" in errors.getvalue()
+        assert cli("send", run_id, "secrets/example.txt")[0] == cli("send", run_id, "é" * 2049)[0] == 2
+        preamble = worker.preamble(worker.WorkerRun(run_id, "mail test"))
+        assert f"{tmp}\\autarch\\state\\mail\\{run_id}" in preamble
+        assert f"msg.py inbox --for {run_id} --mark-read" in preamble
 
 
 def check_handoffs(tmp: Path) -> None:
@@ -1714,7 +1781,7 @@ def check_no_new_consoles(tmp: Path) -> None:
 # ------------------------------------------------------------------------------------------------------------
 # Memory guard. On 2026-12-08 a budget-stopped worker's background render outlived it and froze Kevin's PC (97%
 # memory). Every worker tree and every `memguard.py run` now lives in a capped Job Object; admission is by free
-# memory; one heavy job at a time; Kevin rejected any percentage-based killer.
+# memory; bounded heavy slots; Kevin rejected any percentage-based killer.
 
 MEMGUARD_ALLOC = ("import sys\nchunks = []\ntry:\n    while len(chunks) < 40:\n"
                   "        chunks.append(bytearray(50 * 1024 * 1024))\nexcept MemoryError:\n    sys.exit(3)\n")
@@ -1724,6 +1791,7 @@ def check_memguard(tmp: Path) -> None:
     import ast
     import health
     import memguard as mg
+    import scheduler
     import worker
     from argparse import Namespace
 
@@ -1735,48 +1803,142 @@ def check_memguard(tmp: Path) -> None:
     cfg = dict(mg.DEFAULTS)
     MB = mg.MB
 
-    # 1. Admission for given available-memory readings: light needs cap + 2048 MB free, heavy is lowered to fit
+    # 1. Admission for given available-memory readings: light needs 512 MB headroom + 2048 MB free (its cap is a
+    #    kill ceiling, Dec 10), heavy is lowered to fit
     #    (never below 2048), a running heavy job's headroom counts as used, and the refusal says how much is free.
     assert mg.plan_cap(False, 4096, cfg) == 2048
     assert mg.plan_cap(True, 9000, cfg) == 5120 and mg.plan_cap(True, 6000, cfg) == 3952
     assert mg.plan_cap(True, 4096, cfg) == 2048 and mg.plan_cap(True, 9000, cfg, cap_mb=3000) == 3000
     assert mg.plan_cap(False, 6000, cfg, cap_mb=1024, reserved_mb=2900) == 1024
-    for heavy, avail, reserved in ((False, 4095, 0), (True, 4095, 0), (False, 6000, 2000)):
+    assert mg.plan_cap(False, 4600, cfg) == 2048 and mg.plan_cap(False, 2560, cfg) == 2048
+    for heavy, avail, reserved in ((False, 2559, 0), (True, 4095, 0), (False, 4500, 2000)):
         try:
             mg.plan_cap(heavy, avail, cfg, reserved_mb=reserved)
             raise AssertionError(f"admitted heavy={heavy} at {avail} MB available, {reserved} MB reserved")
         except mg.Refused as e:
             assert f"only {avail} MB" in str(e), e
-    assert mg.looks_heavy("Lamplit ep 2: render the video") and mg.looks_heavy("x", "Kokoro TTS for ep 3")
+    assert mg.looks_heavy("Lamplit ep 2: render the video") and mg.looks_heavy("Kokoro TTS for ep 3", "x")
+    assert not mg.looks_heavy("Research brief", "mentions ffmpeg and Blender render times")   # brief words alone
     assert not mg.looks_heavy("Check the rendered pages", "fix the listing")
+    assert not mg.looks_heavy("x", "cut frames with ffmpeg\n<!-- memguard: light -->")
+    assert mg.looks_heavy("x", "memguard: heavy\nmemguard: light") and mg.looks_heavy("x", "<!-- memguard: heavy -->")
 
-    # 2. One heavy job at a time (an OS lock: a second holder is refused with the first one's title).
+    # Idle/locked lowers the floor. A return below (or at) the present floor blocks scheduling before Job().
+    row = dict(registry="owner-test", title="owner test", heavy=False, priority="normal", queued_since=time.time())
+    with (patch.object(mg, "session_locked", return_value=False) as locked,
+          patch.object(mg, "idle_seconds", return_value=601) as idle,
+          patch.object(mg, "available_mb", return_value=1600) as memory,
+          patch.object(mg.HeavyLock, "holder", return_value={}),
+          patch.object(mg, "Job") as job, patch.object(mg, "log") as events):
+        away = mg.settings()
+        assert not mg.owner_present() and away["min_free_mb"] < 2048   # config min_free_mb_away (512 on Dec 10)
+        assert mg.plan_cap(False, 1600, away) == 2048 and "owner away since" in mg.owner_status()
+        idle.return_value = 5
+        assert mg.owner_present() and mg.settings()["min_free_mb"] == 2048
+        for avail in (1600, 2048):
+            memory.return_value = avail
+            with scheduler.locked(state):
+                try:
+                    scheduler.admit_locked(state, row, [row])
+                    raise AssertionError("admitted before the present floor recovered")
+                except mg.Refused as exc:
+                    assert "admissions paused" in str(exc)
+        job.assert_not_called()
+        assert events.call_args.args[0] == "OWNER-HOLD" and "admissions paused" in mg.owner_status()
+        assert mg.plan_cap(False, 2560, mg.settings()) == 2048
+        locked.return_value = True
+        assert not mg.owner_present() and mg.settings()["min_free_mb"] == away["min_free_mb"]
+        for probe in (locked, idle):
+            probe.side_effect = OSError("unavailable")
+            assert mg.owner_present() and mg.settings()["min_free_mb"] == 2048
+            probe.side_effect = None
+
+    # 2. Real heavy byte-range locks and Job Objects. The second needs its minimum cap plus the current
+    #    floor after reserving the first job's headroom. Each running job gets its own reservation limit.
     lock_path = state / "heavy.lock"
-    with patch.object(mg, "HEAVY_LOCK", lock_path), patch.object(mg, "LOG", log):
-        first = mg.HeavyLock()
-        first.acquire({"pid": os.getpid(), "born": mg.created_at(os.getpid()), "title": "render A", "cap_mb": 4000,
-                       "used_mb": 1000})
-        assert mg.HeavyLock.holder()["title"] == "render A" and mg.reserved_mb() == 3000
+    with (patch.object(mg, "HEAVY_LOCK", lock_path), patch.object(mg, "LOG", log),
+          patch.object(mg, "settings", return_value=dict(cfg)) as settings):
+        assert cfg["max_heavy"] == 2
+        first = mg.admit("render A", heavy=True, avail=6000)
+        second = None
         try:
-            mg.HeavyLock().acquire({"pid": os.getpid(), "title": "render B"})
-            raise AssertionError("a second heavy job got the lock")
-        except mg.Refused as e:
-            assert "render A" in str(e), e
-        try:
-            mg.admit("worker render B", heavy=True, avail=20000)
-            raise AssertionError("admit() let a second heavy job start")
-        except mg.Refused:
-            pass
-        first.release()
-        assert mg.HeavyLock.holder() is None and mg.reserved_mb() == 0
-        job, lock = mg.admit("worker render B", heavy=True, avail=6000)
-        try:
-            assert job.cap_mb == 3952 and mg.HeavyLock.holder()["cap_mb"] == 3952
+            holders = mg.HeavyLock.holder()
+            assert first[0].cap_mb == 3952 and holders[0]["title"] == "render A"
+            assert holders.keys() == {0} and first[1].slot == 0
+            assert mg.reserved_mb() == cfg["heavy_reserve_max_mb"] == 1536
+            first[1].update(used_mb=3500)
+            assert mg.reserved_mb() == 452
+            first[1].update(used_mb=0)
+
+            now = time.time()
+            aged = dict(registry="heavy", title="render C", heavy=True, priority="normal",
+                        queued_since=now - scheduler.HEAVY_WAIT - 1)
+            light = dict(registry="light", title="light", heavy=False, priority="high", queued_since=now)
+            for floor, available in ((2048, 4096), (512, 4095)):
+                settings.return_value = dict(cfg, min_free_mb=floor, owner_away_estimated=False,
+                                             owner_away_since=now if floor == 512 else None)
+                assert scheduler.reason(aged, [aged, light], available, settings.return_value, now).startswith(
+                    "waiting for memory")
+                assert "queued over 10 minutes" in scheduler.reason(
+                    light, [aged, light], available, settings.return_value, now)
+                try:
+                    mg.admit("render B short", heavy=True, avail=available)
+                    raise AssertionError("admitted another heavy job below its minimum plus floor and reservation")
+                except mg.Refused as e:
+                    assert "1536 MB more is held" in str(e), e
+                assert mg.HeavyLock.holder().keys() == {0}, "memory refusal leaked a slot"
+
+            # At 4096 MB the owner-away floor fits exactly: 1536 held + 2048 cap + 512 free.
+            second = mg.admit("render B", heavy=True, avail=4096)
+            holders = mg.HeavyLock.holder()
+            assert second[0].cap_mb == 2048 and second[1].slot == 1
+            assert {slot: h["title"] for slot, h in holders.items()} == {0: "render A", 1: "render B"}
+            assert [h["cap_mb"] for h in holders.values()] == [3952, 2048]
+            assert mg.reserved_mb() == 3072
+            # A light job must also leave both reservations intact.
+            assert scheduler.reason(light, [light], 4095, settings.return_value, now).startswith("waiting for memory")
+            waiting = "waiting for a heavy slot (2/2 in use)"
+            assert scheduler.reason(aged, [aged, light], 9000, settings.return_value, now) == waiting
+            assert scheduler.reason(light, [aged, light], 9000, settings.return_value, now) == ""
+            try:
+                mg.admit("render C", heavy=True, avail=20000)
+                raise AssertionError("admitted a third heavy job with both slots locked")
+            except mg.Refused as e:
+                assert str(e) == waiting, e
+            with (patch.object(worker, "STATE", state), patch.object(worker, "read_usage", return_value={}),
+                  patch.object(worker, "active_workers", return_value=[])):
+                slots_line = "Heavy slots: 2/2 in use"
+                assert slots_line in list(worker.queue_lines([]))
+                assert slots_line in worker.usage_text()
+            status = mg.status()
+            assert "slot 1: render A" in status and "slot 2: render B" in status, status
         finally:
-            mg.finish(job, lock)
-        assert mg.HeavyLock.holder() is None
+            try:
+                mg.finish(*first)
+                if second is not None:
+                    assert mg.HeavyLock.holder().keys() == {1} and mg.reserved_mb() == 1536
+            finally:
+                if second is not None:
+                    mg.finish(*second)
+        assert mg.HeavyLock.holder() == {} and mg.reserved_mb() == 0
+
+        # If metadata is missing, an occupied byte still counts and gets the full reservation.
+        unknown = mg.HeavyLock()
+        unknown.acquire({})
+        try:
+            assert mg.HeavyLock.holder() == {0: {}} and mg.reserved_mb() == 1536
+        finally:
+            unknown.release()
+
+        # A separate process can exit without clearing its metadata. Its OS lock must go away anyway.
+        crash = ("import os, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import memguard as mg; "
+                 "h = mg.HeavyLock(Path(sys.argv[2])); "
+                 "h.acquire(dict(pid=os.getpid(), born=mg.created_at(os.getpid()), title='stale')); os._exit(0)")
+        subprocess.run([sys.executable, "-B", "-c", crash, str(HERE), str(lock_path)],
+                       check=True, timeout=10, creationflags=NO_WINDOW)
+        assert b"stale" in lock_path.read_bytes() and mg.HeavyLock.holder() == {}
         text = log.read_text(encoding="utf-8")
-        assert "REFUSE worker render B (heavy)" in text and "ADMIT worker render B (heavy): cap 3952 MB" in text, text
+        assert "ADMIT render B (heavy): cap 2048 MB" in text and "REFUSE render C (heavy)" in text, text
 
     # 3. A real job: the limits are set at creation (cap, below-normal CPU, kill-on-close, no breakaway), a child
     #    started through WorkerRun.spawn is inside it with low memory priority, a child allocating past the cap
@@ -1825,34 +1987,30 @@ def check_memguard(tmp: Path) -> None:
     # 4. The standalone runner: same cap, the child's exit code back, "memory cap hit" printed.
     err = io.StringIO()
     with patch.object(mg, "LOG", log), patch.object(mg, "ROOT", tmp / "no-stop-here"), \
-            patch.object(mg, "available_mb", return_value=100000), patch("sys.stderr", err):
+            patch.object(mg, "STATE", state), patch.object(mg, "available_mb", return_value=100000), patch("sys.stderr", err):
         rc = mg.main(["run", "--cap-mb", "300", "--title", "selftest hog", "--", sys.executable, "-c", MEMGUARD_ALLOC])
         assert rc == 3 and "memory cap hit" in err.getvalue(), (rc, err.getvalue())
         assert mg.main(["run", "--", sys.executable, "-c", "raise SystemExit(7)"]) == 7
-    with patch.object(mg, "LOG", log), patch.object(mg, "ROOT", tmp / "no-stop-here"), \
-            patch.object(mg, "available_mb", return_value=3000), patch("sys.stderr", err):
+    # Use the same fixed admission policy as the boundary checks above, regardless of owner presence.
+    with (patch.object(mg, "LOG", log), patch.object(mg, "ROOT", tmp / "no-stop-here"),
+          patch.object(mg, "STATE", state), patch.object(mg, "settings", return_value=cfg),
+          patch.object(mg, "available_mb", return_value=2559), patch("sys.stderr", err)):
         assert mg.main(["run", "--", sys.executable, "-c", "0"]) == mg.REFUSED_EXIT and "REFUSED" in err.getvalue()
 
     # 5. Workers: --heavy or a render/TTS brief asks for a heavy job, a refusal never starts the agent and is
     #    reported, and the guard line lands in the result.
-    with patch.object(mg, "admit", side_effect=mg.Refused("only 1000 MB of memory is available")) as admit:
-        run = worker.WorkerRun("e" * 32, "Render ep 2")
-        with patch.object(worker, "WORKERS", state / "workers"), patch.object(worker, "STATE", state):
-            (state / "workers").mkdir(exist_ok=True)
-            assert "1000 MB" in run.guard(Namespace(title="Render ep 2", cap_mb=None), "brief")
-            assert admit.call_args.kwargs == {"heavy": True, "cap_mb": None}
-            run.guard(Namespace(title="Fix a page", heavy=False, cap_mb=1024), "edit the html")
-            assert admit.call_args.kwargs == {"heavy": False, "cap_mb": 1024}
-        req = dict(title="Render ep 2", brief="render it", heavy=True, cap_mb=None, claude_api=False, zen=False,
-                   free=False, gemini=False, model=None, effort=None)
-        (state / "tmp" / f"worker-{'f' * 32}.json").write_text(json.dumps(req), encoding="utf-8")
-        with (patch.object(worker, "WORKERS", state / "workers"), patch.object(worker, "STATE", state),
-              patch.object(worker, "RESULTS", state / "results"), patch.object(worker, "ROOT", tmp / "no-stop-here"),
-              patch.object(worker.nowindow, "install"), patch.object(worker, "perform") as perform):
-            assert worker.run_detached("f" * 32) == 4
-            perform.assert_not_called()
-            row = json.loads((state / "results" / f"{'f' * 32}.json").read_text(encoding="utf-8"))
-            assert "REFUSED (memory guard): only 1000 MB" in row["report"] and row["memory_cap_hit"] is False, row
+    req = dict(title="Render ep 2", brief="render it", heavy=True, cap_mb=None, claude_api=False, zen=False,
+               free=False, gemini=False, model=None, effort=None, no_wait=True)
+    (state / "tmp" / f"worker-{'f' * 32}.json").write_text(json.dumps(req), encoding="utf-8")
+    with (patch.object(worker, "WORKERS", state / "workers"), patch.object(worker, "STATE", state),
+          patch.object(worker, "RESULTS", state / "results"), patch.object(worker, "ROOT", tmp / "no-stop-here"),
+          patch.object(worker.nowindow, "install"), patch.object(worker, "perform") as perform,
+          patch.object(worker, "WRAPUP", state / "wrapup"), patch.object(mg, "LOG", log),
+          patch.object(mg, "available_mb", return_value=1000)):
+        assert worker.run_detached("f" * 32) == 4
+        perform.assert_not_called()
+        row = json.loads((state / "results" / f"{'f' * 32}.json").read_text(encoding="utf-8"))
+        assert "REFUSED (memory guard)" in row["report"] and not row["memory_cap_hit"], row
 
     # 5b. The Dec 8 failure: the agent exits by itself (budget hit) and leaves a background process behind. The
     #     worker's end must end it too, and the report must say so.
@@ -1873,11 +2031,13 @@ def check_memguard(tmp: Path) -> None:
 
     req = dict(req, title="Agent leaves a render behind", brief="write the file", heavy=False)
     (state / "tmp" / f"worker-{'9' * 32}.json").write_text(json.dumps(req), encoding="utf-8")
+    report = state / "results" / f"{'9' * 32}.json"
     with (patch.object(worker, "WORKERS", state / "workers"), patch.object(worker, "STATE", state),
           patch.object(worker, "RESULTS", state / "results"), patch.object(worker, "ROOT", tmp / "no-stop-here"),
           patch.object(worker.nowindow, "install"), patch.object(worker, "perform", side_effect=perform),
-          patch.object(mg, "LOG", log), patch.object(mg, "available_mb", return_value=100000)):
-        assert worker.run_detached("9" * 32) == 1
+          patch.object(mg, "LOG", log), patch.object(mg, "HEAVY_LOCK", state / "test-heavy.lock"),
+          patch.object(mg, "available_mb", return_value=100000)):
+        assert worker.run_detached("9" * 32) == 1, report.read_text("utf-8")
     assert handles, "the fake agent did not start: " + (state / "results" / f"{'9' * 32}.json").read_text("utf-8")
     try:
         assert _winapi.WaitForSingleObject(handles[0], 5000) == _winapi.WAIT_OBJECT_0, \
@@ -1892,14 +2052,54 @@ def check_memguard(tmp: Path) -> None:
     import process_guard as pg
     P = pg.Process
     table = {200: P(200, 100, "ffmpeg.exe"), 300: P(300, 101, "notepad.exe"), 101: P(101, 4, "explorer.exe"),
-             400: P(400, 100, "old.exe"), 500: P(500, 200, "python.exe")}
-    born = {200: 50.0, 300: 60.0, 400: 5.0, 500: 70.0}
+             400: P(400, 100, "old.exe"), 500: P(500, 200, "python.exe"), 600: P(600, 100, "msedge.exe"),
+             601: P(601, 100, "msedge.exe"), 602: P(602, 100, "msedge.exe"), 603: P(603, 100, "msedge.exe"),
+             604: P(604, 600, "crashpad.exe"), 605: P(605, 100, "msedge.exe")}
+    born = {200: 50.0, 300: 60.0, 400: 5.0, 500: 70.0, **{p: 60.0 for p in range(600, 606)}}
+    profile = Path.home() / ".autarch-secrets" / "edge-profile"
+    own_flag = f"--user-data-dir={profile}"
+    marker = "NOT_A_REAL_SECRET_123"
+    args = {200: ["ffmpeg.exe", "-i", marker], 600: ["msedge.exe", f"https://example.test/?token={marker}"],
+            602: ["msedge.exe", own_flag + "-other"], 603: ["msedge.exe", own_flag],
+            605: ["msedge.exe", own_flag, r"/user-data-dir=C:\other"]}
+    parent = mg.command_label("python.exe", ["python.exe", "autarch/worker.py", "--key", marker])
     killed = []
-    with patch.object(pg, "snapshot", side_effect=lambda: {p: r for p, r in table.items() if p not in killed}), \
-            patch.object(mg, "created_at", side_effect=born.get), \
-            patch.object(mg, "kill_pid", side_effect=lambda pid: killed.append(pid) or True):
-        got = mg.sweep_orphans({100: 40.0, 101: 40.0})
-    assert sorted(p for p, _ in got) == [200, 500] and sorted(killed) == [200, 500], got
+    with (patch.object(pg, "snapshot", side_effect=lambda: {p: r for p, r in table.items() if p not in killed}),
+          patch.object(pg, "arguments", side_effect=lambda pids: {p: args[p] for p in pids if p in args}),
+          patch.object(mg, "created_at", side_effect=born.get), patch.object(mg, "log") as events,
+          patch.object(mg, "kill_pid", side_effect=lambda pid, born, image: killed.append(pid) or True)):
+        got = mg.sweep_orphans({100: 40.0, 101: 40.0}, {100: parent}, "selftest")
+    assert sorted(p for p, _ in got) == sorted(killed) == [200, 500, 603], got
+    rows = [call.args for call in events.call_args_list]
+    assert {int(re.search(r"\bpid=(\d+)", line)[1]) for event, line in rows if event == "ORPHAN-PROTECTED"} == {
+        600, 601, 602, 605}
+    assert any(event == "ORPHAN-KILL" and "pid=200 parent_pid=100 parent_command=python.exe autarch/worker.py" in line
+               for event, line in rows), rows
+    assert any(event == "ORPHAN-KILL" and "pid=500 parent_pid=200 parent_command=ffmpeg.exe" in line
+               for event, line in rows), rows
+    assert all(marker not in line for _, line in rows), rows
+    assert not mg.autarch_edge(["msedge.exe", "--", own_flag])
+    assert not mg.autarch_edge(["msedge.exe", "--user-data-dir", str(profile)])
+    assert mg.autarch_edge(["msedge.exe", f"--user-data-dir={profile.resolve()}"])
+    with (patch.object(mg, "_with_process", side_effect=lambda _pid, _access, fn: fn(7)),
+          patch.object(mg, "_created_at", return_value=9.0), patch.object(mg, "_image", return_value="msedge.exe"),
+          patch.object(mg, "TerminateProcess") as terminate):
+        assert not mg.kill_pid(7, 8.0, "msedge.exe") and not terminate.called, "a recycled PID could be killed"
+        assert not mg.kill_pid(7, 9.0, "python.exe") and not terminate.called, "a changed image could be killed"
+
+    # No browser is started. The child actually invokes webbrowser with the inherited
+    # setting, but patches its Windows fallback so a regression cannot open Kevin's Edge.
+    env = worker.worker_environment(dict(os.environ, browser="owner-browser", rclone_auth_no_open_browser="false"),
+                                    "browser-selftest")
+    assert "browser" not in env and "rclone_auth_no_open_browser" not in env
+    probe = ("import os, webbrowser\n"
+             "def unexpected(*args): raise AssertionError('default browser fallback')\n"
+             "os.startfile = unexpected\n"
+             "assert os.environ['RCLONE_AUTH_NO_OPEN_BROWSER'] == 'true'\n"
+             "assert webbrowser.open('https://example.invalid/?a=b&c=d')\n")
+    test = subprocess.run([sys.executable, "-B", "-c", probe], env=env, creationflags=NO_WINDOW,
+                          timeout=10, capture_output=True)
+    assert test.returncode == 0, "worker browser no-op failed or attempted Windows default browser fallback"
 
     # 7. health.py reports cap hits, orphans and survivors from guard.log, not routine admissions.
     lines = ["[2026-12-09T01:00:00Z] ADMIT worker x (light): cap 2048 MB, 6000 MB available",
@@ -1937,6 +2137,211 @@ def check_memguard(tmp: Path) -> None:
     assert found == set(kills), found
 
 
+def check_scheduler(tmp: Path) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    import memguard as mg
+    import scheduler
+    import wait
+    import worker
+
+    state = tmp / "scheduler"
+    workers = state / "workers"
+    workers.mkdir(parents=True)
+    with (patch.object(worker, "STATE", state), patch.object(worker, "WORKERS", workers),
+          patch.object(worker, "WRAPUP", state / "wrapup"), patch.object(worker, "ROOT", tmp),
+          patch.object(mg, "HEAVY_LOCK", state / "heavy.lock"), patch.object(mg, "LOG", state / "guard.log"),
+          patch.object(mg, "_away_since", return_value=(None, False)),
+          patch.object(mg, "available_mb", return_value=1000) as memory, patch.object(wait, "STATE", state)):
+        def request(name, priority="normal", heavy=False):
+            run = worker.WorkerRun(name, name)
+            args = argparse.Namespace(title=name, brief="text", heavy=heavy, priority=priority)
+            assert "waiting for" in run.guard(args, args.brief) and run.job is None
+            assert json.loads(run.registry.read_text())["status"] == "queued"
+            return run, args
+
+        first, a = request("first", "low")
+        high, b = request("high", "high")
+        later, c = request("later", "high")
+        memory.return_value = 2560
+        assert "high (high priority)" in first.guard(a, a.brief)
+        assert "high (high priority)" in later.guard(c, c.brief)
+        assert high.guard(b, b.brief) is None and high.job.cap_mb == 2048
+        try:
+            assert "waiting for memory" in later.guard(c, c.brief)
+        finally:
+            high.cleanup()
+        memory.return_value = 1000
+        heavy, d = request("Render", heavy=True)
+        heavy.record["queued_since"] -= 3601
+        heavy.register()
+        assert wait.overdue_notice(wait.workers()).startswith("1 workers queued over an hour")
+        assert wait.overdue_notice(wait.workers()) is None
+        memory.return_value = 3500
+        assert "heavy worker queued" in later.guard(c, c.brief)
+        memory.return_value = 8000
+        assert heavy.guard(d, d.brief) is None and heavy.lock is not None
+        heavy.cleanup()
+        assert wait.overdue_notice(wait.workers()) is None
+        for run in (first, later):
+            run.cleanup()
+
+        # Both polls see room for exactly one light worker. The loser must consult the winner's grant.
+        memory.return_value = 1000
+        pair = [request("one"), request("two")]
+        barrier = threading.Barrier(2)
+        def poll(item):
+            run, args = item
+            barrier.wait(timeout=5)
+            return run.guard(args, args.brief)
+        with scheduler.locked(state):
+            scheduler.save(state, {})
+        memory.return_value = 2560
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(poll, pair))
+            assert results.count(None) == 1 and pair[0][0].job is not None, results
+            assert "waiting for memory" in pair[1][0].guard(pair[1][1], "text")
+            after_window = time.time() + scheduler.BURST_SECONDS + 1
+            with patch.object(time, "time", return_value=after_window):
+                assert pair[1][0].guard(pair[1][1], "text") is None
+        finally:
+            for run, _ in pair:
+                run.cleanup()
+
+        # Exercise the retry loop, including cancellation before the next admission and post reuse.
+        for control in ("recover", "stop", "wrap"):
+            memory.return_value = 1000
+            run = worker.WorkerRun(control, control)
+            args = argparse.Namespace(title=control, brief="small task")
+            def queued(role, title, message, on_create):
+                assert "Queued: waiting for memory" in message
+                assert run.job is None and run.record["status"] == "queued"
+                assert "small task" not in message
+                on_create("123")
+                if control == "stop":
+                    worker.stop_path(control).touch()
+                elif control == "wrap":
+                    worker.wrap_up(control, None)
+                memory.return_value = 8000
+            try:
+                with (patch.object(scheduler, "RETRY_SECONDS", 0), patch.object(worker.discord, "new_thread", queued),
+                      patch.object(worker.discord, "edit_message") as update, patch.object(worker.discord, "edit_thread"),
+                      patch.object(worker.discord, "post_to") as post):
+                    try:
+                        assert run.await_guard(args) is None and control == "recover"
+                        assert run.record["status"] == "running"
+                        update.assert_called_once()
+                        assert worker.open_post(control, "Codex", "low", args.brief, run)[0] == "123"
+                        post.assert_called_once()
+                    except SystemExit as exc:
+                        assert (control, exc.code) in (("stop", 130), ("wrap", 0)) and run.job is None
+                        update.assert_not_called()
+            finally:
+                worker.stop_path(control).unlink(missing_ok=True)
+                run.cleanup()
+
+        # The same UUID changes status in place. Wake only on its eventual disappearance.
+        with (patch.object(wait, "ROOT", tmp), patch.object(wait, "reminder_due", return_value=None),
+              patch.object(wait, "workers", side_effect=[{"a": {"status": "queued", "queued_since": time.time()}},
+                                                         {"a": {"status": "running"}}, {}]),
+              patch.object(time, "sleep") as slept, patch.object(sys, "argv", ["wait.py"]),
+              redirect_stdout(io.StringIO()) as output):
+            assert wait.main() == 0 and "1 worker(s) finished" in output.getvalue()
+            slept.assert_called_once()
+
+        with patch.object(time, "time") as clock, patch.object(mg, "log") as log:
+            memory.return_value = 1500
+            for second in (100, 115, 130, 145, 160, 175):
+                clock.return_value = second
+                scheduler.sample_pressure(state)
+            assert "Admissions paused" in scheduler.pressure_line(state)
+            assert [c.args[0] for c in log.call_args_list] == ["PRESSURE"]
+            clock.return_value = 181
+            memory.return_value = 4096
+            scheduler.sample_pressure(state)
+            assert not scheduler.pressure_line(state)
+            assert log.call_args.args[0] == "RECOVERY"
+
+
+def check_browser_slots(tmp: Path) -> None:
+    import memguard as mg
+    import worker
+
+    state = tmp / "browser-slots"
+    workers = state / "workers"
+    workers.mkdir(parents=True)
+    runs = []
+
+    def request(name, brief="default brief", **flags):
+        run = worker.WorkerRun(name, name)
+        runs.append(run)
+        return run, argparse.Namespace(title=name, brief=brief, **flags)
+
+    with (patch.object(worker, "STATE", state), patch.object(worker, "WORKERS", workers),
+          patch.object(worker, "WRAPUP", state / "wrapup"), patch.object(worker, "ROOT", tmp),
+          patch.object(mg, "HEAVY_LOCK", state / "heavy.lock"), patch.object(mg, "LOG", state / "guard.log"),
+          patch.object(mg, "available_mb", return_value=16000)):
+        assert mg.settings()["max_browser"] == 1
+        # The title and brief's ordinary words do not count. The exact comment and CLI flag do.
+        first, a = request("First", "Open the site.\n<!-- browser -->")
+        with (patch.object(worker, "launch_and_wait", return_value=0) as launch,
+              patch.object(sys, "argv", ["worker.py", "--browser", "--priority", "low", "--title", "Second", "text"])):
+            assert worker.main() == 0
+            b, brief = launch.call_args.args
+            b.brief = brief
+        second = worker.WorkerRun("second", b.title)
+        runs.append(second)
+        high, c = request("Priority", "<!-- browser -->", priority="high")
+        normal, d = request("Autarch browser", "Discuss browser choices and Playwright.")
+        try:
+            assert first.guard(a, a.brief) is None and first.browser_lock is not None and first.lock is None
+            waiting = "waiting for the browser (in use by First)"
+            assert second.guard(b, b.brief) == waiting and second.job is None
+            assert high.guard(c, c.brief) == waiting and high.job is None
+            row = json.loads(second.registry.read_text(encoding="utf-8"))
+            assert row["status"] == "queued" and row["browser"] is True and row["reason"] == waiting
+            assert normal.guard(d, d.brief) is None and normal.browser_lock is None
+
+            for flag in ("--queue", "--usage"):
+                with (patch.object(worker, "codex_live_usage"), patch.object(worker, "gemini_usage"),
+                      patch.object(sys, "argv", ["worker.py", flag]), redirect_stdout(io.StringIO()) as output):
+                    assert worker.main() == 0
+                    assert "Browser slots: 1/1 in use by First" in output.getvalue()
+                    assert waiting in output.getvalue()
+
+            # Releasing doesn't require the registry to be removed, and honors existing queue priorities.
+            first.end_guard()
+            assert mg.browser_slots_status(state) == "Browser slots: 0/1 in use"
+            assert second.guard(b, b.brief) == "waiting for Priority (high priority) to start"
+            assert high.guard(c, c.brief) is None
+            assert second.guard(b, b.brief) == "waiting for the browser (in use by Priority)"
+            high.cleanup()
+            assert second.guard(b, b.brief) is None
+            second.end_guard()
+
+            # Refusal after locking (e.g. a changed memory reading) must roll back the browser grant.
+            retry, e = request("Retry", browser=True)
+            with patch.object(mg, "admit", side_effect=mg.Refused("memory changed")):
+                assert retry.guard(e, e.brief) == "memory changed"
+            assert mg.browser_slots_status(state) == "Browser slots: 0/1 in use"
+
+            # os._exit leaves stale holder metadata, but Windows automatically releases the lock.
+            crash = ("import os, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                     "import memguard as mg; h = mg.BrowserLock(Path(sys.argv[2]), 1); "
+                     "h.acquire(dict(pid=os.getpid(), born=mg.created_at(os.getpid()), title='crashed worker')); "
+                     "os._exit(9)")
+            child = subprocess.run([sys.executable, "-B", "-c", crash, str(HERE), str(state)],
+                                   timeout=15, capture_output=True, creationflags=NO_WINDOW)
+            assert child.returncode == 9, child.stderr
+            assert b"crashed worker" in (state / "browser.lock").read_bytes()
+            assert mg.browser_slots_status(state) == "Browser slots: 0/1 in use"
+            assert retry.guard(e, e.brief) is None
+        finally:
+            for run in runs:
+                run.cleanup()
+
+
 def check_opencode_retry() -> bool:
     """Transient-network classifier and the 100-character thread-name limit."""
     sys.path.insert(0, str(HERE))
@@ -1950,6 +2355,337 @@ def check_opencode_retry() -> bool:
             and not worker.is_transient_net_error("invalid key")
             and len(name) <= 100 and name.endswith(" \u00b7 default") and "\u2026" in name
             and worker.fit_name("short") == "short")
+
+
+def check_kb(tmp: Path) -> None:
+    import kb
+
+    root = tmp / "kb-test"
+    store = kb.KB(root)
+    source_fields = {"title": "Test clip", "type": "video", "url": "", "creator": "",
+                     "date_published": "", "date_studied": date.today().isoformat(),
+                     "venture": "ai-youtube", "raw": ""}
+    source_id = store.create("source", source_fields, "").name.split("-")[0]
+    store.create("source", dict(source_fields, title="Duplicate clip", superseded_by=source_id), "")
+    fields = {"areas": ["youtube-shorts"], "evidence": [source_id], "venture": "ai-youtube",
+              "strength": "anecdote", "status": "open", "date": date.today().isoformat()}
+    first = store.create("finding", dict(fields, claim="Voice starts before the first cut"), "")
+    second = store.create("finding", dict(fields, claim="Place captions low"), "")
+    assert first.name.split("-")[0] != second.name.split("-")[0], "KB reused a finding ID"
+    assert store.search("voice starts", kind="finding")[0]["path"] == store.path(first)
+    docs = root / "docs"
+    docs.mkdir()
+    legacy = docs / "LESSONS.md"
+    legacy.write_text("# Archive\n\n## Payouts\nGumroad notes\n", encoding="utf-8")
+    assert store.search("Gumroad", kind="legacy")[0]["location"] == "docs/LESSONS.md#payouts"
+    legacy.write_text("# Archive\n\n## Payouts\nReplacement entry\n", encoding="utf-8")
+    assert not store.search("Gumroad") and store.search("replacement"), "KB search index is stale"
+    brief = kb.context(["youtube-shorts"], "voice starts", 1, root=root)
+    assert "No playbook exists yet" in brief and "Voice starts" in brief
+    assert len(brief.encode("utf-8")) <= 1024, "KB exceeded the context budget"
+    assert not store.lint().warnings
+
+    clip = store.create("source", dict(source_fields, url="https://youtu.be/Abc_012-xyz?t=10"), "")
+    watch = store.create("source", dict(source_fields, url="https://m.youtube.com/watch?v=Abc_012-xyz"), "")
+    store.create("source", dict(source_fields, url="https://youtube.com/watch?v=Abc_012-xyZ"), "")
+    page = store.create("source", dict(source_fields, url="https://example.com/part/?utm_source=test"), "")
+    page2 = store.create("source", dict(source_fields, url="https://EXAMPLE.com/part#section"), "")
+    store.create("source", dict(source_fields, url="https://example.com/Part"), "")
+    assert kb.normalized_url("https://youtube.com/shorts/Abc_012-xyz?feature=share") == kb.normalized_url(
+        "https://www.youtube-nocookie.com/embed/Abc_012-xyz")
+
+    a = store.create("finding", dict(fields, claim="The 11-barge Short beat the illustrated lake eruption"),
+                     "The lake cross-section and whirlpool both showed scale. The barge clip had 615 times the views.")
+    b = store.create("finding", dict(fields, status="adopted",
+                     claim="The barge Short drew 114 times its median while the lake eruption lagged"),
+                     "The barge clip had 615 times the views. Both used a lake cross-section and whirlpool for scale.")
+    store.create("finding", dict(fields, claim="The 11-barge Short beat the illustrated lake eruption",
+                                 areas=["reddit-forums"]), "")
+    store.create("finding", dict(fields, claim="The 11-barge Short beat the illustrated lake eruption",
+                                 status="superseded", superseded_by=a.name.split("-")[0]), "")
+    report = store.lint()
+    assert (report.source_duplicates, report.finding_duplicates) == (2, 1), report.warnings
+    for left, right in ((clip, watch), (page, page2), (a, b)):
+        pair = f"{left.name.split('-')[0]} / {right.name.split('-')[0]}"
+        assert any(pair in row for row in report.warnings), pair
+    assert "2 duplicate source pairs" in report.summary() and "1 likely duplicate finding pairs" in report.summary()
+    assert not any("unknown area reddit-forums" in row for row in report.warnings), report.warnings
+
+
+def check_ytlock(tmp: Path) -> None:
+    import ytlock
+
+    work = tmp / "ytlock"
+    work.mkdir()
+    config = work / "config.json"
+    config.write_text('{"youtube":{"min_gap_seconds":0.25,"cooldown_minutes":0.02}}', encoding="utf-8")
+    state = work / "state" / "youtube"
+
+    # Use a real child and capture stderr, even when it exits nonzero.
+    messages = io.StringIO()
+    with redirect_stderr(messages):
+        result = ytlock.run([sys.executable, "-c", "import sys; sys.exit('LOGIN_REQUIRED')"],
+                            state=state, config=config, timeout=10)
+        pacing = json.loads((state / "pacing.json").read_text(encoding="utf-8"))
+        assert result.returncode == 1 and "LOGIN_REQUIRED" in result.stderr
+        assert pacing["reason"] == "LOGIN_REQUIRED"
+        assert abs(pacing["cooldown_until"] - pacing["finished_at"] - 1.2) < 0.001
+        with ytlock.slot(state=state, config=config):
+            assert time.time() >= pacing["cooldown_until"], "YouTube cooldown not enforced"
+    assert "waiting" in messages.getvalue() and "cooldown (LOGIN_REQUIRED)" in messages.getvalue()
+    assert ytlock.challenge_reason(b"HTTP Error 429: Too Many Requests") == "HTTP Error 429"
+    assert ytlock.challenge_reason("ERROR: Sign in to confirm you are not a bot") == "Sign in to confirm"
+
+    # Test the executable interface with two separate wrappers sharing one OS lock.
+    for script in ("ytlock.py", "state_io.py"):
+        shutil.copy2(HERE / script, work / script)
+    (state / "pacing.json").unlink()
+    probe = "import json,time; start=time.time(); time.sleep(.65); print(json.dumps([start,time.time()]))"
+    command = [sys.executable, str(work / "ytlock.py"), "run", "--", sys.executable, "-c", probe]
+    workers = []
+    try:
+        for _ in range(2):
+            workers.append(subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            text=True, creationflags=NO_WINDOW))
+        spans, waits = [], []
+        for worker in workers:
+            out, err = worker.communicate(timeout=15)
+            assert worker.returncode == 0, err
+            spans.append(json.loads(out))
+            waits.append(err)
+        (_, first_end), (second_start, _) = sorted(spans)
+        assert second_start >= first_end + 0.25, (spans, waits)
+        flags = work / "state" / "wrapup"
+        flags.mkdir()
+        (flags / "ytlock-test-worker").touch()
+        refused = subprocess.run(command, capture_output=True, text=True, timeout=10, creationflags=NO_WINDOW,
+                                 env=dict(os.environ, AUTARCH_RUN_ID="ytlock-test-worker"))
+        assert refused.returncode == 1 and not refused.stdout and "wrap-up requested" in refused.stderr
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.kill()
+            worker.communicate()
+
+
+def check_archive(tmp: Path) -> None:
+    import archive
+    import kb
+
+    root = tmp / "archive-test"
+    vault = archive.Archive(root)
+    pack = root / "ventures/test/refs/old pack"
+    pack.mkdir(parents=True)
+    md, jpg = pack / "notes.md", pack / "shot.jpg"
+    md.write_text("keep me", encoding="utf-8")
+    jpg.write_bytes(b"frame")
+    store = kb.KB(root)
+    rel = pack.relative_to(root).as_posix()
+    fields = {"title": "Archive test clip", "type": "video", "url": "", "creator": "",
+              "date_published": "", "date_studied": date.today().isoformat(), "venture": "all",
+              "areas": ["worker-ops"], "raw": rel + "/shot.jpg"}
+    raw_source = store.create("source", fields, "")
+    body_source = store.create("source", dict(fields, title="Archive body clip", raw=""),
+                               f"See [frame](../../{rel}/shot.jpg).")
+    other = store.create("source", dict(fields, title="Archive unrelated clip", raw=rel + "2/shot.jpg"), "")
+    for path in ("secrets/file", ".git/index", "autarch/state/run.log", "autarch/state/tmp", "legacy/logs"):
+        try:
+            vault.local(path)
+        except archive.ArchiveError:
+            pass
+        else:
+            raise AssertionError(f"archive allowed protected path {path}")
+    assert vault.local("autarch/state/tmp/own-folder")[0] == root / "autarch/state/tmp/own-folder"
+    if not shutil.which("rclone"):
+        print("Archive integration check skipped (rclone not installed).")
+        return
+    remote_root = tmp / "rclone-store"
+    remote_root.mkdir()
+    config = tmp / "rclone.conf"
+    config.write_text(f"[archive]\ntype = alias\nremote = {remote_root.as_posix()}\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("RCLONE_")}
+    with patch.dict(os.environ, dict(env, RCLONE_CONFIG=str(config)), clear=True), redirect_stdout(io.StringIO()):
+        vault.push(pack, dest="tests/round-trip", keep_text=True, delete_local=True)
+        remote = "archive:Autarch-archive/tests/round-trip"
+        assert md.exists() and not jpg.exists(), "--keep-text did not keep only the text"
+        assert "shot.jpg" in vault.rclone("lsf", remote).splitlines()
+        assert "notes.md" not in vault.rclone("lsf", remote).splitlines()
+        assert vault.records() == [[date.today().isoformat(), rel, remote, "5", "1", "notes.md"]]
+        assert remote in kb.archive_hint(store.search("Archive test clip", kind="source")[0]["archive"])
+        assert f"pull {remote}" in store.context(["worker-ops"], "archive")
+        for path in (raw_source, body_source):
+            note = kb.Note.read(path, "source")
+            assert note.scalar("archive") == remote and not kb.field_warnings(note)
+        assert not kb.Note.read(other, "source").scalar("archive")
+        vault.pull(remote)
+        assert jpg.read_bytes() == b"frame" and md.read_text(encoding="utf-8") == "keep me"
+        # Real rclone copy succeeds, then check against a missing destination fails.
+        rclone = vault.rclone
+
+        def fail_check(command, *args, **kwargs):
+            if command == "check":
+                args = (args[0], remote + "/missing", *args[2:])
+            return rclone(command, *args, **kwargs)
+
+        with patch.object(vault, "rclone", side_effect=fail_check):
+            try:
+                vault.push(pack, dest="tests/not-verified", keep_text=True, delete_local=True)
+            except archive.ArchiveError as exc:
+                assert "rclone check failed" in str(exc)
+            else:
+                raise AssertionError("archive did not fail verification")
+        assert jpg.exists() and md.exists() and len(vault.records()) == 1
+
+        now = time.time()
+        fresh = pack.with_name("fresh")
+        fresh.mkdir()
+        old_download = pack / "leftover.webm"
+        other_download = fresh / "old.mp4"
+        fresh_frame = fresh / "fresh.jpg"
+        stale_kb = store.kb / "packs/stale.md"
+        stale_kb.parent.mkdir()
+        for path in (old_download, other_download, fresh_frame, stale_kb):
+            path.write_bytes(b"test file")
+        for path, days in ((md, 8), (jpg, 8), (old_download, 8), (pack, 8),
+                           (other_download, 2), (fresh, 8), (stale_kb, 31)):
+            os.utime(path, (now - days * archive.DAY,) * 2)
+        vault.sweep(now)
+        assert md.exists() and fresh_frame.exists()
+        assert not any(p.exists() for p in (jpg, old_download, other_download, stale_kb))
+        assert vault.rclone("lsf", archive.remote_path(rel)).splitlines() == ["shot.jpg"]
+        assert len(vault.records()) == 2
+
+
+def check_librarian(tmp: Path) -> None:
+    """Exercise the actual prompt and dispatch wiring without starting a model or publishing a post."""
+    from argparse import Namespace
+    import kb
+    import worker
+
+    root = tmp / "librarian"
+    state = root / "autarch" / "state"
+    packs = root / "kb" / "packs"
+    packs.mkdir(parents=True)
+    wrap = state / "wrapup"
+    wrap.mkdir(parents=True)
+    store = kb.KB(root)
+    fields = {"areas": ["youtube-shorts"], "evidence": [], "venture": "ai-youtube",
+              "critical": "true", "strength": "anecdote", "status": "open", "date": date.today().isoformat()}
+    first = store.create("finding", dict(fields, claim="Start voice immediately"), "").name.split("-")[0]
+    global_id = store.create("finding", dict(fields, claim="Keep a global rule", areas=["writing"], venture="all"),
+                             "").name.split("-")[0]
+    brief = "Write a five-line plan.\nDo not create production files."
+    not_relevant = f"Critical findings checked and not relevant: {global_id} (No customer-facing copy)\n"
+    pack = f"Areas: youtube-shorts\n\n## Rules that apply to this job\n- Show a number [{first}]\n\n{not_relevant}"
+    mechanical = "## Open findings\nMechanical fallback"
+    run_id = "a" * 32
+    path = packs / f"{run_id}.md"
+    calls = []
+
+    def dispatch(a, message, run):
+        calls.append((a, message, run.librarian, worker.preamble(run) + message))
+        if run.librarian:
+            assert worker.open_post(a.title, "Fake", a.effort, message, run) == (None, "")
+            path.write_text(pack, encoding="utf-8", newline="\n")
+        else:
+            worker.open_post(a.title, "Fake", a.effort, message, run)
+        return 0
+
+    def raw(run, areas, title):
+        assert not run.librarian and areas == "youtube-shorts"
+        run.kb_context = mechanical
+
+    base = Namespace(title="Librarian check", kb="youtube-shorts", effort="high", model="pinned",
+                     zen=True, free=False, gemini=False, claude_api=False)
+
+    with (patch.object(worker, "ROOT", root), patch.object(worker, "STATE", state),
+          patch.object(worker, "WRAPUP", wrap), patch.object(worker, "WORKERS", state / "workers"),
+          patch.object(worker.memguard, "Job") as stage_job, patch.object(worker.memguard, "finish") as finish,
+          patch.object(worker, "_atomic_write"), patch.object(worker, "perform_pool", side_effect=dispatch),
+          patch.object(worker, "load_kb_context", side_effect=raw) as load,
+          patch.object(worker.discord, "new_thread") as post, redirect_stdout(io.StringIO())):
+        def perform(**overrides):
+            calls.clear()
+            post.reset_mock()
+            run = worker.WorkerRun(run_id, base.title)
+            run.job = Mock(cap_mb=1000)
+            assert worker.perform(Namespace(**(vars(base) | overrides)), brief, run) == 0
+            return run
+
+        for overrides in ({"librarian": True}, {}, {"librarian": True, "kb": None}):
+            with patch.dict(os.environ, {"AUTARCH_TEST_LIBRARIAN_FAIL": "0"}):
+                run = perform(**overrides)
+            stage, main = calls
+            assert stage[0].effort == "low" and stage[0].zen and stage[0].model == base.model
+            assert stage[2] and brief in stage[3] and f"kb/packs/{run_id}.md" in stage[3]
+            assert all(f"kb.py {command}" in stage[3] for command in ("search", "context", "critical"))
+            assert "Critical findings checked and not relevant:" in stage[3]
+            assert not main[2] and main[0].effort == "high"
+            assert "WHAT AUTARCH ALREADY KNOWS (follow it)" in main[3] and pack.strip() in main[3], run.librarian_note
+            assert "The librarian already gathered" in main[3] and "kb.py context" not in main[3]
+            assert run.librarian_job is None
+            finish.assert_called_with(stage_job.return_value)
+            post.assert_called_once()
+            assert f"{len(pack.encode('utf-8'))} bytes" in post.call_args.args[2]
+        load.assert_not_called()
+
+        path.unlink()
+        with patch.dict(os.environ, {"AUTARCH_TEST_LIBRARIAN_FAIL": "1"}):
+            perform(librarian=True)
+            assert len(calls) == 1 and mechanical in calls[0][3] and brief in calls[0][3]
+            assert "Fallback: mechanical KB context" in post.call_args.args[2] and not path.exists()
+            perform(librarian=True, kb=None)
+            assert len(calls) == 1 and "WHAT AUTARCH ALREADY KNOWS" not in calls[0][3]
+            assert "Fallback: no injected context" in post.call_args.args[2]
+            perform(kb_raw=True)
+            assert len(calls) == 1 and mechanical in calls[0][3] and "Librarian" not in post.call_args.args[2]
+        (wrap / run_id).touch()
+        perform(librarian=True)
+        assert not calls and not post.called
+        (wrap / run_id).unlink()
+
+    for missing in (pack.removesuffix(not_relevant), pack.replace(global_id, global_id + "9")):
+        path.write_text(missing, encoding="utf-8")
+        try:
+            store.read_pack(path, ["youtube-shorts"])
+        except ValueError as exc:
+            assert str(exc) == f"pack omits critical findings: {global_id}", exc
+        else:
+            raise AssertionError("a librarian pack omitted a critical finding but passed")
+    for bad in (pack.replace(f"[{first}]", "[F9999]"),
+                "## No citations", pack + "á" * kb.PACK_LIMIT_BYTES):
+        path.write_text(bad, encoding="utf-8")
+        try:
+            store.read_pack(path, ["youtube-shorts"])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a bad librarian pack was accepted")
+    path.write_text(pack, encoding="utf-8")
+    assert store.lint().packs == 1
+    assert not store.search("Show a number", kind="legacy"), "librarian output was indexed as evidence"
+
+    seen = []
+
+    def stalled_pool(a, message, run):
+        if run.librarian:
+            child = run.spawn([sys.executable, "-B", "-c", "import time; time.sleep(60)"],
+                              creationflags=NO_WINDOW)
+            seen.append(child.pid)
+            return child.wait(timeout=15)
+        assert mechanical in worker.preamble(run) and not worker.alive(seen[0])
+        return 0
+
+    with (patch.object(worker, "ROOT", root), patch.object(worker, "STATE", state),
+          patch.object(worker, "WRAPUP", wrap), patch.object(worker, "WORKERS", state / "workers"),
+          patch.dict(os.environ, {"AUTARCH_TEST_LIBRARIAN_FAIL": "0"}),
+          patch.object(worker, "LIBRARIAN_SECONDS", 2),
+          patch.object(worker, "perform_pool", side_effect=stalled_pool),
+          patch.object(worker, "load_kb_context", side_effect=raw), redirect_stdout(io.StringIO())):
+        run = worker.WorkerRun(run_id, base.title)
+        run.job = Mock(cap_mb=512)
+        assert worker.perform(base, brief, run) == 0 and len(seen) == 1
+        assert "timed out after 15 minutes" in run.librarian_note and not worker.alive(seen[0])
 
 
 def main() -> int:
@@ -1976,16 +2712,24 @@ def main() -> int:
         scratch.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix="selftest-", dir=scratch))
         try:
+            check_kb(tmp)
+            check_ytlock(tmp)
+            check_archive(tmp)
+            check_librarian(tmp)
             check_runner_guard(tmp)
             check_effort(tmp)
             check_reminders(tmp)
             check_status(tmp)
             check_claude_api(tmp)
             check_claude_wrapper(tmp)
+            check_worker_mail(tmp)
             check_handoffs(tmp)
             check_handoff_reminders(tmp)
             check_worker_stop(tmp)
             check_memguard(tmp)
+            with redirect_stdout(io.StringIO()):
+                check_scheduler(tmp)
+            check_browser_slots(tmp)
             check_public_sync(tmp)
             check_windowless_guard(tmp)
             check_nowindow(tmp)

@@ -7,23 +7,26 @@ to 97% and froze Kevin's PC. Since then every worker's process tree, and every c
   * below-normal CPU priority and low memory priority, so Windows trims Autarch's pages before Kevin's apps,
   * kill-on-close and no breakaway: when the owner ends for any reason (even a hard kill) Windows ends every
     process in the job, and no child can leave it. The owner also ends the job itself and checks it is empty.
-A job starts only if available memory minus its cap stays >= guard.min_free_mb (config.json); a heavy job's cap
-is lowered to fit, never below guard.heavy_min_mb. One heavy job at a time (autarch/state/heavy.lock).
+Admission keeps guard.min_free_mb free while the owner is present, or guard.min_free_mb_away while away.
+Heavy caps are lowered to fit, never below guard.heavy_min_mb. Up to guard.max_heavy jobs share heavy.lock,
+with admission budgeting for each running heavy job's remaining growth.
 Kevin rejected a percentage-based killer (Dec 8, 7:33 PM): nothing here kills anything by system memory percent.
 A running job ends only by its own cap or its own end. Events go to autarch/state/guard.log (health.py reads it).
 
   python autarch/memguard.py run [--heavy] [--cap-mb N] [--title TEXT] -- COMMAND [ARGS ...]
   python autarch/memguard.py status
 
-`run` returns the command's exit code (75 = refused: not enough free memory or a heavy job is already running;
+`run` returns the command's exit code (75 = refused: not enough free memory or all heavy slots are in use;
 130 = interrupted). It prints "memory cap hit" when the job reached its cap.
 """
 from __future__ import annotations
 
 import argparse
 import ctypes as C
+import errno
 import json
 import msvcrt
+import ntpath
 import os
 import re
 import shutil
@@ -34,6 +37,9 @@ import time
 from ctypes import wintypes as W
 from pathlib import Path
 
+from clock import fmt_local
+import process_guard as processes
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 STATE = HERE / "state"
@@ -41,7 +47,11 @@ LOG = STATE / "guard.log"
 HEAVY_LOCK = STATE / "heavy.lock"
 REFUSED_EXIT = 75
 MB = 1024 * 1024
-DEFAULTS = {"min_free_mb": 2048, "light_job_memory_mb": 2048, "worker_job_memory_mb": 5120, "heavy_min_mb": 2048}
+DEFAULTS = {"min_free_mb": 2048, "min_free_mb_away": 1024, "owner_idle_minutes": 10,
+            "light_job_memory_mb": 2048, "worker_job_memory_mb": 5120, "heavy_min_mb": 2048,
+            "light_admit_mb": 512, "heavy_reserve_max_mb": 1536, "max_heavy": 2, "max_browser": 1}
+# A brief line `memguard: light` / `memguard: heavy` (optionally inside <!-- -->) overrides the keyword guess.
+MARKER = re.compile(r"^\s*(?:<!--\s*)?memguard:\s*(light|heavy)\b", re.I | re.M)
 HEAVY_WORDS = re.compile(r"\b(?:render|renders|rendering|tts|text-to-speech|ffmpeg|blender|kokoro)\b", re.I)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CREATE_SUSPENDED = 0x4
@@ -57,7 +67,7 @@ MEMORY_PRIORITY_LOW, PROCESS_MEMORY_PRIORITY = 2, 0   # winnt.h: VERY_LOW 1, LOW
 
 
 class Refused(Exception):
-    """The job may not start now (memory or the one-heavy-job rule). The message says why."""
+    """The job may not start now (memory or heavy slot availability). The message says why."""
 
 
 # ---------------------------------------------------------------------------------------------------- Windows API
@@ -103,18 +113,43 @@ class ThreadEntry(C.Structure):
 _k32 = C.WinDLL("kernel32", use_last_error=True) if os.name == "nt" else None
 
 
-def _api(name, result, *args):
-    fn = getattr(_k32, name)
+class LastInputInfo(C.Structure):
+    _fields_ = [("cbSize", W.UINT), ("dwTime", W.DWORD)]
+
+
+class WTSSessionPrefix(C.Structure):
+    _fields_ = [("session_id", W.DWORD), ("state", C.c_int), ("flags", W.LONG)]
+
+
+class WTSInfoData(C.Union):
+    # Only read the documented prefix of WTSINFOEX_LEVEL1_W. Its LARGE_INTEGERs give the union 8-byte alignment.
+    _fields_ = [("session", WTSSessionPrefix), ("_alignment", C.c_int64)]
+
+
+class WTSInfoPrefix(C.Structure):
+    _fields_ = [("level", W.DWORD), ("data", WTSInfoData)]
+
+
+def _api(name, result, *args, dll=None):
+    fn = getattr(_k32 if dll is None else dll, name)
     fn.restype, fn.argtypes = result, args
     return fn
 
 
 if _k32 is not None:
+    _user32 = C.WinDLL("user32", use_last_error=True)
+    _wts = C.WinDLL("wtsapi32", use_last_error=True)
+    GetTickCount = _api("GetTickCount", W.DWORD)
+    GetLastInputInfo = _api("GetLastInputInfo", W.BOOL, C.POINTER(LastInputInfo), dll=_user32)
+    WTSQuerySessionInformationW = _api("WTSQuerySessionInformationW", W.BOOL, W.HANDLE, W.DWORD, C.c_int,
+                                       C.POINTER(C.c_void_p), C.POINTER(W.DWORD), dll=_wts)
+    WTSFreeMemory = _api("WTSFreeMemory", None, C.c_void_p, dll=_wts)
     CreateJobObjectW = _api("CreateJobObjectW", W.HANDLE, C.c_void_p, W.LPCWSTR)
     SetInformationJobObject = _api("SetInformationJobObject", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD)
     QueryInformationJobObject = _api("QueryInformationJobObject", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD,
                                      C.POINTER(W.DWORD))
     AssignProcessToJobObject = _api("AssignProcessToJobObject", W.BOOL, W.HANDLE, W.HANDLE)
+    IsProcessInJob = _api("IsProcessInJob", W.BOOL, W.HANDLE, W.HANDLE, C.POINTER(W.BOOL))
     TerminateJobObject = _api("TerminateJobObject", W.BOOL, W.HANDLE, W.UINT)
     CreateIoCompletionPort = _api("CreateIoCompletionPort", W.HANDLE, W.HANDLE, W.HANDLE, C.c_size_t, W.DWORD)
     GetQueuedCompletionStatus = _api("GetQueuedCompletionStatus", W.BOOL, W.HANDLE, C.POINTER(W.DWORD),
@@ -122,6 +157,8 @@ if _k32 is not None:
     CloseHandle = _api("CloseHandle", W.BOOL, W.HANDLE)
     OpenProcess = _api("OpenProcess", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
     TerminateProcess = _api("TerminateProcess", W.BOOL, W.HANDLE, W.UINT)
+    QueryFullProcessImageNameW = _api("QueryFullProcessImageNameW", W.BOOL, W.HANDLE, W.DWORD, W.LPWSTR,
+                                      C.POINTER(W.DWORD))
     SetProcessInformation = _api("SetProcessInformation", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD)
     GetProcessInformation = _api("GetProcessInformation", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD)
     GetProcessTimes = _api("GetProcessTimes", W.BOOL, W.HANDLE, *[C.POINTER(W.FILETIME)] * 4)
@@ -145,7 +182,14 @@ def available_mb() -> int:
     """Available physical memory (`\\Memory\\Available MBytes`), from GlobalMemoryStatusEx."""
     st = MemoryStatus(dwLength=C.sizeof(MemoryStatus))
     _check(GlobalMemoryStatusEx(C.byref(st)), "GlobalMemoryStatusEx")
-    return int(st.ullAvailPhys // MB)
+    available = int(st.ullAvailPhys // MB)
+    # A removable file can lower the reading for a live queue drill. It cannot raise real capacity.
+    if limit := os.environ.get("AUTARCH_AVAILABLE_MB_FILE"):
+        try:
+            return min(available, max(0, int(Path(limit).read_text(encoding="ascii").strip())))
+        except FileNotFoundError:
+            pass
+    return available
 
 
 def _with_process(pid: int, access: int, fn):
@@ -172,14 +216,16 @@ def memory_priority(pid: int) -> int | None:
     return _with_process(pid, PROCESS_QUERY_LIMITED, read)
 
 
+def _created_at(handle) -> float | None:
+    t = [W.FILETIME() for _ in range(4)]
+    if not GetProcessTimes(handle, *[C.byref(x) for x in t]):
+        return None
+    return ((t[0].dwHighDateTime << 32 | t[0].dwLowDateTime) - 11644473600 * 10**7) / 1e7   # FILETIME epoch (1601) to Unix seconds
+
+
 def created_at(pid: int) -> float | None:
     """Process creation time (epoch seconds), or None if it cannot be read."""
-    def read(h):
-        t = [W.FILETIME() for _ in range(4)]
-        if not GetProcessTimes(h, *[C.byref(x) for x in t]):
-            return None
-        return ((t[0].dwHighDateTime << 32 | t[0].dwLowDateTime) - 11644473600 * 10**7) / 1e7   # FILETIME epoch (1601) to Unix seconds
-    return _with_process(pid, PROCESS_QUERY_LIMITED, read)
+    return _with_process(pid, PROCESS_QUERY_LIMITED, _created_at)
 
 
 def private_mb(pid: int) -> float:
@@ -189,8 +235,19 @@ def private_mb(pid: int) -> float:
     return _with_process(pid, PROCESS_QUERY_LIMITED, read) or 0.0
 
 
-def kill_pid(pid: int) -> bool:
-    return bool(_with_process(pid, PROCESS_TERMINATE, lambda h: TerminateProcess(h, 1)))
+def _image(handle) -> str:
+    path = C.create_unicode_buffer(32768)
+    n = W.DWORD(len(path))
+    if QueryFullProcessImageNameW(handle, 0, path, C.byref(n)):
+        return ntpath.basename(path.value).lower()
+    return ""
+
+
+def kill_pid(pid: int, born: float, image: str) -> bool:
+    # Check and terminate on the same handle. PID reuse may have happened before
+    # the creation-time probe (different image) or after it (different birth time).
+    return bool(_with_process(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED,
+                              lambda h: _created_at(h) == born and _image(h) == image and TerminateProcess(h, 1)))
 
 
 def resume_process(pid: int) -> int:
@@ -222,10 +279,60 @@ def has_console() -> bool:
     return GetConsoleProcessList(ids, 4) > 0
 
 
-# ---------------------------------------------------------------------------------------------------- config, log
+# ---------------------------------------------------------------------------------------------------- presence, config, log
+
+def idle_seconds() -> float:
+    """Seconds since this interactive session's last input. Windows also counts injected SendInput events."""
+    if _k32 is None:
+        raise OSError("Windows input timing unavailable")
+    info = LastInputInfo(C.sizeof(LastInputInfo))
+    if not GetLastInputInfo(C.byref(info)):
+        raise OSError("GetLastInputInfo failed")
+    elapsed = (GetTickCount() - info.dwTime) & 0xffffffff   # both ticks are DWORDs
+    if elapsed >= 1 << 31:   # ambiguous: a future input tick can look like weeks of inactivity
+        raise OSError("ambiguous last-input tick")
+    return elapsed / 1000
+
+
+def session_locked() -> bool:
+    """Use the current interactive session's WTS lock flag, not access to a desktop as a proxy."""
+    if _k32 is None:
+        raise OSError("Windows session status unavailable")
+    buffer, size = C.c_void_p(), W.DWORD()
+    # Local server, WTS_CURRENT_SESSION, WTSSessionInfoEx.
+    if not WTSQuerySessionInformationW(None, 0xffffffff, 25, C.byref(buffer), C.byref(size)):
+        raise OSError("WTS session query failed")
+    try:
+        if not buffer or size.value < C.sizeof(WTSInfoPrefix):
+            raise OSError("missing WTS session information")
+        info = WTSInfoPrefix.from_address(buffer.value)
+        session = info.data.session
+        if info.level != 1 or not session.session_id or session.state != 0 or session.flags not in (0, 1):
+            raise OSError("unknown or non-interactive WTS session state")
+        return session.flags == 0
+    finally:
+        WTSFreeMemory(buffer)
+
+
+def _away_since(idle_minutes: int) -> tuple[float | None, bool]:
+    """Return the away timestamp and whether it is estimated from input rather than the idle cutoff."""
+    try:
+        locked = session_locked()
+        idle = idle_seconds()
+    except OSError:
+        return None, False   # any failed presence probe protects the owner's reserve
+    cutoff = max(1, idle_minutes) * 60
+    if locked:
+        # WTS reports lock state, not when the lock happened. Bound the estimate by the idle cutoff.
+        return time.time() - idle + (cutoff if idle >= cutoff else 0), True
+    return (time.time() - (idle - cutoff), False) if idle >= cutoff else (None, False)
+
+
+def owner_present() -> bool:
+    return settings()["owner_away_since"] is None
 
 def settings() -> dict:
-    """guard section of config.json over the defaults (config.example.json on a fresh checkout)."""
+    """Guard config and one presence snapshot. min_free_mb is the effective floor for this sample."""
     for name in ("config.json", "config.example.json"):
         try:
             cfg = json.loads((HERE / name).read_text(encoding="utf-8")).get("guard") or {}
@@ -240,7 +347,32 @@ def settings() -> dict:
             out[k] = int(cfg.get(k, DEFAULTS[k]))
         except (TypeError, ValueError):
             pass
+    out["max_heavy"] = max(1, min(out["max_heavy"], HeavyLock.AT // HeavyLock.SIZE))
+    out["max_browser"] = max(1, min(out["max_browser"], BrowserLock.AT // BrowserLock.SIZE))
+    since, estimated = _away_since(out["owner_idle_minutes"])
+    out.update(owner_away_since=since, owner_away_estimated=estimated)
+    if since is not None:
+        out["min_free_mb"] = max(0, min(out["min_free_mb"], out["min_free_mb_away"]))
     return out
+
+
+def _owner_recovery(cfg: dict, avail_mb: int) -> str:
+    floor = cfg["min_free_mb"]
+    if cfg.get("owner_away_since") is None and avail_mb <= floor:
+        return f"owner present, admissions paused until available memory is above {floor} MB"
+    return ""
+
+
+def owner_status() -> str:
+    cfg = settings()
+    since = cfg["owner_away_since"]
+    who = "owner present" if since is None else f"owner away since {fmt_local(since, date=True)}"
+    if cfg["owner_away_estimated"]:
+        who += " (locked, time estimated)"
+    avail = available_mb()
+    recovery = _owner_recovery(cfg, avail)
+    status = f"{who} | {cfg['min_free_mb']} MB floor | {avail} MB available"
+    return f"{status} | {recovery.removeprefix('owner present, ')}" if recovery else status
 
 
 def log(event: str, text: str) -> None:
@@ -254,19 +386,29 @@ def log(event: str, text: str) -> None:
 
 
 def looks_heavy(*texts: str) -> bool:
-    """A brief or title that mentions rendering, TTS, ffmpeg, Blender or Kokoro is a heavy media job."""
-    return any(HEAVY_WORDS.search(t or "") for t in texts)
+    """texts = (title, brief, ...). A `memguard: heavy|light` marker line in any of them decides (heavy wins).
+    Otherwise only the TITLE's words count: briefs mention rendering and ffmpeg in passing far too often, which
+    queued research jobs behind renders all day on Dec 10. Real media jobs say so in the title or pass --heavy."""
+    marks = {m.lower() for t in texts for m in MARKER.findall(t or "")}
+    if "heavy" in marks:
+        return True
+    if "light" in marks:
+        return False
+    return bool(texts) and bool(HEAVY_WORDS.search(texts[0] or ""))
 
 
 # ---------------------------------------------------------------------------------------------------- admission
 
 def plan_cap(heavy: bool, avail_mb: int, cfg: dict, cap_mb: int | None = None, reserved_mb: int = 0) -> int:
     """The job's memory cap in MB, or Refused. Light: the cap as asked. Heavy: lowered to fit, never below
-    heavy_min_mb. Either way available memory, less what a running heavy job may still grow into (reserved_mb),
-    minus the cap must stay >= min_free_mb."""
+    heavy_min_mb. Either way available memory, less what running heavy jobs may still grow into (reserved_mb),
+    minus the required headroom must stay >= the effective floor."""
     floor = cfg["min_free_mb"]
+    if recovery := _owner_recovery(cfg, avail_mb):
+        log("OWNER-HOLD", f"{avail_mb} MB schedulable; {recovery}")
+        raise Refused(f"only {avail_mb} MB of memory is available; {recovery}")
     free = avail_mb - reserved_mb
-    held = f" ({reserved_mb} MB more is held for the running heavy job)" if reserved_mb else ""
+    held = f" ({reserved_mb} MB more is held for running heavy jobs)" if reserved_mb else ""
     if heavy:
         cap = min(cap_mb or cfg["worker_job_memory_mb"], free - floor)
         if cap < cfg["heavy_min_mb"]:
@@ -274,83 +416,202 @@ def plan_cap(heavy: bool, avail_mb: int, cfg: dict, cap_mb: int | None = None, r
                           f"{cfg['heavy_min_mb'] + floor} MB ({cfg['heavy_min_mb']} MB cap + {floor} MB kept free "
                           "for Kevin). Wait for memory to free up.")
         return cap
+    # Light: the cap is a kill ceiling, not a reservation (a Codex worker really uses ~300 MB; Kevin, Dec 10).
     cap = cap_mb or cfg["light_job_memory_mb"]
-    if free - cap < floor:
-        raise Refused(f"only {avail_mb} MB of memory is available{held}; this job needs {cap + floor} MB "
-                      f"({cap} MB cap + {floor} MB kept free for Kevin). Wait for memory to free up.")
+    need = min(cap, cfg.get("light_admit_mb", cap))
+    if free - need < floor:
+        raise Refused(f"only {avail_mb} MB of memory is available{held}; this job needs {need + floor} MB "
+                      f"({need} MB headroom + {floor} MB kept free for Kevin). Wait for memory to free up.")
     return cap
 
 
-class HeavyLock:
-    """One heavy job at a time. An OS byte-range lock, so a crashed or killed holder releases it at once.
-    The holder's details (pid, title, cap, current use) sit in the first bytes, the lock far past them."""
+class _SlotLock:
+    """One OS byte-range lock per slot. A crashed holder cannot keep its slot locked.
+
+    Slot i uses lock byte AT+i and a separate metadata record at SIZE*i.
+    """
     AT, SIZE = 1 << 20, 1024
 
-    def __init__(self, path: Path | None = None):
-        self.path, self.f = path or HEAVY_LOCK, None
+    def __init__(self, path: Path, slots: int):
+        self.path, self.slots = path, slots
+        self.f, self.slot = None, None
+        self.info: dict = {}
+
+    @classmethod
+    def _try_slot(cls, f, slot: int) -> bool:
+        f.seek(cls.AT + slot)
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError as exc:
+            if exc.errno != errno.EACCES:
+                raise
+            return False
 
     def acquire(self, info: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        f = self.path.open("r+b" if self.path.exists() else "w+b")
+        # Open or create without truncating, including if two processes see a missing file.
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_BINARY)
+        f = os.fdopen(fd, "r+b", buffering=0)
         try:
-            f.seek(self.AT)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
-            f.close()
-            h = self.holder(self.path) or {}
-            raise Refused(f"another heavy job is running ({h.get('title', 'unknown')}, PID {h.get('pid', '?')}). "
-                          "Only one heavy job runs at a time; start this one after it ends.") from None
-        self.f = f
-        self.update(**info)
+            for slot in range(self.slots):
+                if self._try_slot(f, slot):
+                    self.f, self.slot, self.info = f, slot, {}
+                    self.update(**info)
+                    return
+            raise Refused(self.full_reason())
+        finally:
+            if self.f is None:
+                f.close()
 
     def update(self, **fields) -> None:
         if self.f is None:
             return
-        self.info = dict(getattr(self, "info", {}), **fields)
-        data = json.dumps(self.info, ensure_ascii=True).encode()[:self.SIZE].ljust(self.SIZE)
+        self.info.update(fields)
+        data = json.dumps(self.info, ensure_ascii=False).encode("utf-8", "replace")
+        if len(data) > self.SIZE:
+            # A long escaped title must not truncate the cap or invalidate the record.
+            data = json.dumps(dict(self.info, title="<title too long>")).encode("ascii")
         try:
-            self.f.seek(0)
-            self.f.write(data)
-            self.f.flush()
+            self.f.seek(self.slot * self.SIZE)
+            self.f.write(data.ljust(self.SIZE))
         except OSError:
-            pass
+            pass   # a locked slot without readable details still reserves headroom
 
     def release(self) -> None:
         if self.f is not None:
             try:
-                self.f.seek(0)
-                self.f.write(b" " * self.SIZE)   # no stale holder details for the next reader
-                self.f.flush()
-                self.f.seek(self.AT)
-                msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
+                self.f.seek(self.slot * self.SIZE)
+                self.f.write(b" " * self.SIZE)
             except OSError:
                 pass
-            self.f.close()
-            self.f = None
+            finally:
+                try:
+                    self.f.seek(self.AT + self.slot)
+                    msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                finally:
+                    self.f.close()
+                    self.f, self.slot = None, None
+
+    @classmethod
+    def holders(cls, path: Path, slots: int) -> dict[int, dict]:
+        """Occupied slots (zero-based) and their details. An unreadable occupied slot maps to {}."""
+        try:
+            f = path.open("r+b", buffering=0)
+        except FileNotFoundError:
+            return {}
+        holders = {}
+        with f:
+            for slot in range(slots):
+                if cls._try_slot(f, slot):
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                    continue   # any leftover record came from a released or crashed holder
+                f.seek(slot * cls.SIZE)
+                try:
+                    info = json.loads(f.read(cls.SIZE).strip() or b"null")
+                    pid, born = int(info["pid"]), float(info["born"])
+                    actual = created_at(pid)
+                    holders[slot] = info if actual is not None and abs(actual - born) < 1 else {}
+                except (OSError, ValueError, TypeError, KeyError):
+                    holders[slot] = {}
+        return holders
+
+
+class HeavyLock(_SlotLock):
+    """Keep the existing heavy.lock layout, so jobs running under older guards still count."""
+
+    def __init__(self, path: Path | None = None, *, max_heavy: int | None = None):
+        self.max_heavy = settings()["max_heavy"] if max_heavy is None else max_heavy
+        super().__init__(path or HEAVY_LOCK, self.max_heavy)
+
+    @classmethod
+    def holder(cls, path: Path | None = None, *, max_heavy: int | None = None) -> dict[int, dict]:
+        return cls.holders(path or HEAVY_LOCK, settings()["max_heavy"] if max_heavy is None else max_heavy)
+
+    def full_reason(self) -> str:
+        return f"waiting for a heavy slot ({self.slots}/{self.slots} in use)"
+
+
+class BrowserLock(_SlotLock):
+    """Schedule Autarch's dedicated browser independently of heavy memory slots."""
+
+    def __init__(self, state: Path, slots: int):
+        super().__init__(state / "browser.lock", slots)
+
+    @classmethod
+    def holder(cls, state: Path, slots: int) -> dict[int, dict]:
+        return cls.holders(state / "browser.lock", slots)
 
     @staticmethod
-    def holder(path: Path | None = None) -> dict | None:
-        """The live holder's details, or None. Liveness = same PID with the same creation time."""
+    def names(holders: dict[int, dict]) -> str:
+        return ", ".join(" ".join((h.get("title") or "an unknown worker").split()) for h in holders.values())
+
+    def full_reason(self) -> str:
+        return self.wait_reason(self.holders(self.path, self.slots))
+
+    @classmethod
+    def wait_reason(cls, holders: dict[int, dict]) -> str:
+        return f"waiting for the browser (in use by {cls.names(holders) or 'another worker'})"
+
+
+def reserved_mb(cfg: dict | None = None, holders: dict[int, dict] | None = None) -> int:
+    """Sum unused heavy headroom, capped separately for each occupied slot."""
+    cfg = settings() if cfg is None else cfg
+    if holders is None:
+        holders = HeavyLock.holder(max_heavy=cfg["max_heavy"])
+    limit = max(0, cfg.get("heavy_reserve_max_mb", DEFAULTS["heavy_reserve_max_mb"]))
+    total = 0
+    for h in holders.values():
         try:
-            raw = (path or HEAVY_LOCK).read_bytes()[:HeavyLock.SIZE].decode("ascii", "replace").strip()
-            info = json.loads(raw or "null")
-            pid, born = int(info["pid"]), float(info["born"])
-        except (OSError, ValueError, TypeError, KeyError):
-            return None
-        now = created_at(pid)
-        return info if now is not None and abs(now - born) < 1 else None
-
-
-def reserved_mb() -> int:
-    """What a running heavy job may still grow into: its cap minus its current use."""
-    h = HeavyLock.holder()
-    try:
-        return max(0, int(h["cap_mb"]) - int(h.get("used_mb", 0))) if h else 0
-    except (KeyError, TypeError, ValueError):
-        return 0
+            total += min(limit, max(0, int(h["cap_mb"]) - int(h.get("used_mb", 0))))
+        except (KeyError, TypeError, ValueError):
+            total += limit   # starter or unreadable holder: budget conservatively
+    return total
 
 
 # ---------------------------------------------------------------------------------------------------- the job
+
+def command_label(image: str, argv: list[str]) -> str:
+    """A command line for diagnostics, with all argument values omitted by default.
+
+    Shell bodies, inline code, OAuth URLs and credentials must never reach guard.log.
+    Keep known CLI verbs/flags and actual repo script names so launchers are distinguishable.
+    """
+    safe_words = {"exec", "app-server", "login", "mcp", "authorize", "config", "reconnect", "about",
+                  "start", "stop", "--no-browser", "--auth-no-open-browser", "--user-data-dir",
+                  "--remote-debugging-port", "-c", "/c", "-command", "-file", "-m", "-b"}
+    parts = [image]
+    for i, arg in enumerate(argv[1:], 1):
+        flag = arg.partition("=")[0].lower()
+        script = Path(arg)
+        if flag in safe_words and (flag.startswith(("-", "/")) or i <= 2):
+            parts.append(flag)
+        elif (i <= 4 and script.suffix.lower() in {".py", ".js", ".mjs", ".ps1", ".cmd"}
+              and re.fullmatch(r"[\w./\\: -]+", arg)):
+            path = Path(os.path.abspath(ROOT / script))
+            if path.is_relative_to(ROOT):
+                rel = path.relative_to(ROOT)
+                if rel.parts[0] in {"autarch", "ops", "ventures"} and "state" not in rel.parts and path.is_file():
+                    parts.append(rel.as_posix())
+                    continue
+            parts.append("<arg>")
+        else:
+            parts.append("<arg>")
+    return subprocess.list2cmdline(parts[:12]) + (" …" if len(parts) > 12 else "")
+
+
+def observed_command(pid: int) -> str | None:
+    # On the job completion port's hot path, don't spawn PowerShell for every process.
+    if processes.psutil is not None:
+        try:
+            proc = processes.psutil.Process(pid)
+            return command_label(proc.name(), proc.cmdline())
+        except (processes.psutil.Error, OSError, ValueError):
+            pass
+    return None
+
 
 class Job:
     """One Job Object: memory cap, below-normal CPU, low memory priority, kill-on-close, no breakaway.
@@ -360,6 +621,7 @@ class Job:
     def __init__(self, cap_mb: int, label: str = "job"):
         self.cap_mb, self.label, self.started = int(cap_mb), label, time.time()
         self.seen: dict[int, float] = {}
+        self.commands: dict[int, str] = {}
         self.cap_hit = False
         self.on_tick = None            # called about every 5 s from the watcher (heavy jobs report their use)
         self._closed = False
@@ -394,8 +656,12 @@ class Job:
             if GetQueuedCompletionStatus(self.port, C.byref(msg), C.byref(key), C.byref(ov), 500):
                 pid = ov.value or 0
                 if msg.value == MSG_NEW_PROCESS and pid:
-                    self.seen.setdefault(pid, time.time())
-                    _with_process(pid, PROCESS_SET_INFORMATION, set_low_priority)
+                    born = _with_process(pid, PROCESS_QUERY_LIMITED, self._member_birth)
+                    if born is not None:
+                        self.seen.setdefault(pid, born)
+                        _with_process(pid, PROCESS_SET_INFORMATION, set_low_priority)
+                        if pid not in self.commands and (command := observed_command(pid)):
+                            self.commands.setdefault(pid, command)
                 elif msg.value == MSG_JOB_MEMORY_LIMIT and not self.cap_hit:
                     self.cap_hit = True
                     log("CAP-HIT", f"{self.label}: the job reached its {self.cap_mb} MB memory cap "
@@ -407,9 +673,17 @@ class Job:
                 except Exception:
                     pass
 
+    def _member_birth(self, handle) -> float | None:
+        # A completion message may outlive the process it describes. Don't claim a recycled PID.
+        member = W.BOOL()
+        if IsProcessInJob(handle, self.handle, C.byref(member)) and member.value:
+            return _created_at(handle)
+        return None
+
     def add(self, handle, pid: int) -> None:
         _check(AssignProcessToJobObject(self.handle, handle), "AssignProcessToJobObject")
-        self.seen.setdefault(pid, time.time())
+        if (born := _created_at(handle)) is not None:
+            self.seen[pid] = born
         set_low_priority(handle)
 
     def spawn(self, cmd, **kw) -> subprocess.Popen:
@@ -425,6 +699,9 @@ class Job:
         proc = subprocess.Popen(cmd, creationflags=kw.pop("creationflags", NO_WINDOW) | CREATE_SUSPENDED, **kw)
         try:
             self.add(int(proc._handle), proc.pid)
+            if isinstance(cmd, (list, tuple)) and cmd:
+                argv = list(map(os.fsdecode, cmd))
+                self.commands[proc.pid] = command_label(ntpath.basename(argv[0]), argv)
             if resume_process(proc.pid) < 1:
                 raise OSError("could not resume the guarded process")
         except BaseException:
@@ -470,17 +747,20 @@ class Job:
 
 
 def admit(label: str, *, heavy: bool, cap_mb: int | None = None, avail: int | None = None) -> tuple[Job, HeavyLock | None]:
-    """Admission, then a fresh job. Heavy jobs take the heavy lock first (so two cannot both pass the check).
+    """Admission, then a fresh job. Take a heavy slot before budgeting for the other holders.
     Raises Refused with the reason; every admission and refusal is logged."""
     cfg = settings()
     lock = None
     try:
         if heavy:
-            lock = HeavyLock()
+            lock = HeavyLock(max_heavy=cfg["max_heavy"])
             lock.acquire({"pid": os.getpid(), "born": created_at(os.getpid()), "title": label[:200],
                           "started": time.time()})
         avail = available_mb() if avail is None else avail
-        held = 0 if heavy else reserved_mb()
+        holders = HeavyLock.holder(max_heavy=cfg["max_heavy"])
+        if lock:
+            holders.pop(lock.slot, None)   # do not reserve headroom for the job being planned
+        held = reserved_mb(cfg, holders)
         cap = plan_cap(heavy, avail, cfg, cap_mb, held)
         job = Job(cap, label)
     except Refused as e:
@@ -496,31 +776,60 @@ def admit(label: str, *, heavy: bool, cap_mb: int | None = None, avail: int | No
         lock.update(cap_mb=cap, used_mb=0)
         job.on_tick = lambda j: lock.update(used_mb=j.used_mb())
     log("ADMIT", f"{label} ({'heavy' if heavy else 'light'}): cap {cap} MB, {avail} MB available"
-                 + (f", {held} MB held for the running heavy job" if held else ""))
+                 + (f", {held} MB held for running heavy jobs" if held else ""))
     return job, lock
 
 
-def sweep_orphans(seen: dict[int, float]) -> list[tuple[int, str]]:
-    """Kill live processes whose parent was in the job but which are not (escaped or never assigned).
-    A parent PID that is alive again belongs to someone else now: its children are left alone."""
-    from process_guard import snapshot
+def autarch_edge(argv: list[str]) -> bool:
+    """Require the explicit, dedicated Playwright profile. Unknown or ambiguous means hands off."""
+    profile = Path.home() / ".autarch-secrets" / "edge-profile"
+    normalize = lambda p: ntpath.normcase(ntpath.normpath(p))
+    spellings = {normalize(str(profile))}
+    try:
+        spellings.add(normalize(str(profile.resolve(strict=True))))  # the junction's physical path
+    except OSError:
+        pass
+    switches = []
+    for arg in argv[1:]:
+        if arg == "--":
+            break
+        flag, eq, value = arg.partition("=")
+        if flag.lower() in ("--user-data-dir", "-user-data-dir", "/user-data-dir"):
+            switches.append((flag, eq, value))
+    # Match the exact switch syntax used by ops/browser/autarch_browser.py. Do not
+    # treat a separate positional argument as a profile Chromium necessarily used.
+    return (len(switches) == 1 and switches[0][:2] == ("--user-data-dir", "=")
+            and normalize(switches[0][2]) in spellings)
+
+
+def sweep_orphans(seen: dict[int, float], commands: dict[int, str], label: str) -> list[tuple[int, str]]:
+    """End eligible orphans and log each decision. Do not adopt or descend into protected Edge trees."""
     seen = dict(seen)
+    commands = dict(commands)
+    checked = set(seen)
     killed: list[tuple[int, str]] = []
     for _ in range(8):
-        table = snapshot()
-        found = []
-        for p in table.values():
-            if p.pid in seen or p.parent not in seen or p.parent in table:
-                continue
-            born = created_at(p.pid)
-            if born is not None and born >= seen[p.parent] - 1:
-                found.append(p)
+        table = processes.snapshot()
+        found = [(p, born) for p in table.values()
+                 if p.pid not in checked and p.parent in seen and p.parent not in table
+                 and (born := created_at(p.pid)) is not None and born >= seen[p.parent]]
         if not found:
             break
-        for p in found:
-            seen[p.pid] = created_at(p.pid) or time.time()   # its own children were born after it
-            if kill_pid(p.pid):
+        arguments = processes.arguments({p.pid for p, _ in found})
+        for p, born in found:
+            checked.add(p.pid)
+            args = arguments.get(p.pid, [])
+            command = command_label(p.image, args) if args else f"{p.image} <command unavailable>"
+            detail = (f"{label}: pid={p.pid} parent_pid={p.parent} "
+                      f"parent_command={commands.get(p.parent, '<unavailable>')} command={command}")
+            if p.image == "msedge.exe" and not autarch_edge(args):
+                log("ORPHAN-PROTECTED", f"{detail} (not verified as Autarch Edge)")
+                continue
+            if kill_pid(p.pid, born, p.image):
+                seen[p.pid] = born
+                commands[p.pid] = command
                 killed.append((p.pid, p.image))
+                log("ORPHAN-KILL", detail)
     return killed
 
 
@@ -528,11 +837,10 @@ def finish(job: Job, lock: HeavyLock | None = None) -> dict:
     """End a guarded job for good: note what was still running, close Autarch's Edge gracefully if the job
     started it, terminate the job, check it is empty, sweep for orphans, log, release the heavy lock.
     Returns {cap_hit, peak_mb, cap_mb, leftovers, stuck, orphans, note}."""
-    from process_guard import snapshot
     out = {"cap_mb": job.cap_mb, "cap_hit": False, "peak_mb": 0, "leftovers": [], "stuck": [], "orphans": []}
     try:
         try:
-            table = snapshot()
+            table = processes.snapshot()
             rows = [(p, table[p].image if p in table else "?") for p in job.pids()]
         except OSError:
             rows = [(p, "?") for p in job.pids()]
@@ -546,7 +854,7 @@ def finish(job: Job, lock: HeavyLock | None = None) -> dict:
             pass
         out["cap_hit"] = job.cap_hit or out["peak_mb"] >= job.cap_mb * 0.98
         try:
-            out["orphans"] = sweep_orphans(job.seen)
+            out["orphans"] = sweep_orphans(job.seen, job.commands, job.label)
         except OSError as e:
             log("ERROR", f"{job.label}: orphan sweep failed: {e}")
     finally:
@@ -605,7 +913,12 @@ def run(cmd: list[str], *, heavy: bool = False, cap_mb: int | None = None, title
     cmd = (["cmd.exe", "/d", "/c"] if exe.lower().endswith((".cmd", ".bat")) else []) + [exe, *cmd[1:]]
     label = "run " + (title or Path(exe).name)[:120]   # never log raw command lines
     try:
-        job, lock = admit(label, heavy=heavy, cap_mb=cap_mb)
+        import scheduler
+        from worker import pending_workers
+        row = {"registry": "", "title": label, "heavy": heavy, "cap_mb": cap_mb,
+               "queued_since": time.time(), "priority": "normal"}
+        with scheduler.locked(STATE):
+            job, lock, _ = scheduler.admit_locked(STATE, row, pending_workers(STATE) + [row])
     except Refused as e:
         print(f"memguard: REFUSED: {e}", file=sys.stderr)
         return REFUSED_EXIT
@@ -636,14 +949,33 @@ def run(cmd: list[str], *, heavy: bool = False, cap_mb: int | None = None, title
     return rc
 
 
+def heavy_slots_status(cfg: dict | None = None) -> str:
+    cfg = settings() if cfg is None else cfg
+    slots = cfg["max_heavy"]
+    holders = HeavyLock.holder(max_heavy=slots)
+    return f"Heavy slots: {len(holders)}/{slots} in use"
+
+
+def browser_slots_status(state: Path, cfg: dict | None = None) -> str:
+    cfg = settings() if cfg is None else cfg
+    slots = cfg["max_browser"]
+    holders = BrowserLock.holder(state, slots)
+    return f"Browser slots: {len(holders)}/{slots} in use" + (f" by {BrowserLock.names(holders)}" if holders else "")
+
+
 def status() -> str:
     cfg = settings()
-    h = HeavyLock.holder()
-    heavy = (f"heavy job running: {h.get('title')} (PID {h.get('pid')}, cap {h.get('cap_mb')} MB, "
-             f"using {h.get('used_mb', '?')} MB)") if h else "no heavy job running"
-    return (f"{available_mb()} MB available; keep {cfg['min_free_mb']} MB free; caps: light "
+    slots = cfg["max_heavy"]
+    holders = HeavyLock.holder(max_heavy=slots)
+    details = "; ".join(
+        f"slot {slot + 1}: {h.get('title', '?')} (PID {h.get('pid', '?')}, cap {h.get('cap_mb', '?')} MB, "
+        f"using {h.get('used_mb', '?')} MB)"
+        for slot, h in holders.items()
+    )
+    return (f"{owner_status()}; caps: light "
             f"{cfg['light_job_memory_mb']} MB, heavy up to {cfg['worker_job_memory_mb']} MB "
-            f"(min {cfg['heavy_min_mb']} MB); {heavy}")
+            f"(min {cfg['heavy_min_mb']} MB); Heavy slots: {len(holders)}/{slots} in use"
+            + (f"; {details}" if details else ""))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -656,7 +988,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     split = argv.index("--")
     ap = argparse.ArgumentParser(prog="memguard.py run")
-    ap.add_argument("--heavy", action="store_true", help="heavy media job: one at a time, cap up to guard.worker_job_memory_mb")
+    ap.add_argument("--heavy", action="store_true", help="heavy media job: uses a slot, cap up to guard.worker_job_memory_mb")
     ap.add_argument("--cap-mb", type=int, help="memory cap for the whole process tree, in MB")
     ap.add_argument("--title", help="label for guard.log")
     a = ap.parse_args(argv[1:split])
@@ -666,4 +998,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("memguard", sys.modules[__name__])
     sys.exit(main())
