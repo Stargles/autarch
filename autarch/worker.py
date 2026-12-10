@@ -12,6 +12,7 @@ only for necessary heavier thinking.
   python autarch/worker.py --gemini [--model gemini-4-hydrogen-high] --title "..." --file brief.md
   python autarch/worker.py --zen [--model <id>] --title "..." --file brief.md
   python autarch/worker.py --claude-api [--model sonnet|haiku|opus] --title "..." --file brief.md
+  python autarch/worker.py --muse --title "..." --file brief.md [--attach path ...]
   python autarch/worker.py --heavy [--cap-mb N] ...   a heavy media job (render, TTS, ffmpeg, Blender): see below
   python autarch/worker.py --browser ...   reserve Autarch's shared browser for this worker
   python autarch/worker.py --usage          worker allowance and Claude API credit readings
@@ -84,6 +85,8 @@ import claude_api  # noqa: E402
 import feed  # noqa: E402
 import kb  # noqa: E402
 import memguard  # noqa: E402
+import msg as worker_mail  # noqa: E402
+import muse  # noqa: E402
 import nowindow  # noqa: E402
 import scheduler  # noqa: E402
 from clock import fmt_local  # noqa: E402
@@ -466,6 +469,7 @@ def usage_text() -> str:
                      f"resets {usage_time(g.get('resets'))} (read {usage_time(g.get('at'))})")
     else:
         lines.append("Gemini: no reading yet")
+    lines.append(muse.usage_text())
     o = u.get("openrouter")
     if OR_BLOCK.exists():
         lines.append("OpenRouter: BLOCKED (spend rose; see autarch/state/openrouter.blocked)")
@@ -739,9 +743,9 @@ class WorkerRun:
         with scheduler.locked(STATE):
             self.check_queue_cancel()
             if "queued_since" not in self.record:
-                pool = next((p for p in ("claude_api", "zen", "free", "gemini") if getattr(a, p, False)), "codex")
-                heavy = bool(getattr(a, "heavy", False)) or memguard.looks_heavy(a.title, brief)
-                browser = bool(getattr(a, "browser", False) or BROWSER_MARKER.search(brief))
+                pool = next((p for p in ("claude_api", "zen", "free", "gemini", "muse") if getattr(a, p, False)), "codex")
+                heavy = pool != "muse" and (bool(getattr(a, "heavy", False)) or memguard.looks_heavy(a.title, brief))
+                browser = pool != "muse" and bool(getattr(a, "browser", False) or BROWSER_MARKER.search(brief))
                 cfg = memguard.settings()
                 if heavy and (getattr(a, "cap_mb", None) or cfg["worker_job_memory_mb"]) < cfg["heavy_min_mb"]:
                     raise memguard.Refused(f"requested heavy cap is below guard.heavy_min_mb ({cfg['heavy_min_mb']} MB)")
@@ -1341,7 +1345,7 @@ def run_detached(run_id: str) -> int:
             guard_line = run.end_guard()   # release slots before any continuation starts
             if rc == 0 and wrap_up_requested(run_id):
                 handoff_line = "[handoff] Wrapped up on request; continuation not started."
-            elif rc == 0 and not run.stop_requested():
+            elif rc == 0 and not run.stop_requested() and not getattr(a, "muse", False):
                 try:
                     handoff_line = continue_after_handoff(a, run_id, out.getvalue().partition("\n[usage] ")[0])
                 except Exception as e:  # a failed handoff must never lose the finished report
@@ -1373,10 +1377,12 @@ def run_detached(run_id: str) -> int:
                         output = head.rstrip("\n") + "\n\n" + line + "\n" + (sep + tail if sep else "")
                 _atomic_write(RESULTS / f"{run_id}.json", json.dumps({
                     "title": a.title, "finished": time.time(), "ok": rc == 0, "code": rc,
+                    **({k: run.record.get(k) for k in ("pool", "model", "muse_status", "muse_task_id")}
+                       if getattr(a, "muse", False) else {}),
                     "workflow_thread_id": run.record.get("thread_id"),
                     "memory_cap_hit": bool((run.guard_result or {}).get("cap_hit")),
                     "report": output.rpartition("\n[usage] ")[0].rstrip()
-                    if "\n[usage] " in output else (output or stderr).rstrip(),
+                    if not getattr(a, "muse", False) and "\n[usage] " in output else (output or stderr).rstrip(),
                     "stdout": output, "stderr": stderr,
                 }, ensure_ascii=False))
             finally:
@@ -1461,6 +1467,8 @@ def main() -> int:
     pool.add_argument("--go", action="store_true", help="OpenCode Go: refused (can fall back to paid balance)")
     pool.add_argument("--gemini", action="store_true", help="run on Kevin's Gemini plan (Antigravity CLI)")
     pool.add_argument("--claude-api", action="store_true", help="run on Kevin's free monthly Claude Console credits")
+    pool.add_argument("--muse", action="store_true", help="send a self-contained brief to Muse and wait for its Gmail reply")
+    ap.add_argument("--attach", action="append", default=[], help="file or folder for --muse; repeat for each")
     ap.add_argument("--heavy", action="store_true", help="heavy media job (render, TTS, ffmpeg, Blender): one at a "
                                                          "time, memory cap up to guard.worker_job_memory_mb")
     ap.add_argument("--browser", action="store_true", help="queue for Autarch's shared browser")
@@ -1517,7 +1525,23 @@ def main() -> int:
             print(f"{m['id']}  context {(m.get('limit') or {}).get('context')}  api {api}  {verdict}")
         print("allow-list (config.json zen.free_models): " + ", ".join(sorted(allowed)))
         return 0
-    brief = Path(a.file).read_text(encoding="utf-8") if a.file else " ".join(a.brief)
+    if a.attach and not a.muse:
+        ap.error("--attach requires --muse")
+    if a.muse:
+        if not a.file or not a.title or a.brief:
+            ap.error("--muse requires --title and a self-contained Markdown --file")
+        if any((a.kb, a.kb_raw, a.librarian, a.model, a.effort, a.browser, a.heavy)):
+            ap.error("--muse uses its own external model and tools. Include all context in the brief or attachments.")
+        try:
+            brief = muse.read_instructions(a.file)
+            a.title, _ = muse.checked_brief(a.title, brief, muse.config(), muse.load_credentials(), external=True)
+        except (muse.MuseError, OSError, ValueError, KeyError) as exc:
+            reason = f"{exc} " if isinstance(exc, muse.MuseError) else ""
+            print(f"REFUSED: {reason}Rewrite for an outside agent. Use a self-contained brief and ZIP-relative names.")
+            return 4
+        a.attach = [str(Path(path).absolute()) for path in a.attach]
+    else:
+        brief = Path(a.file).read_text(encoding="utf-8") if a.file else " ".join(a.brief)
     if not a.title or not brief.strip():
         print(__doc__)
         return 2
@@ -1534,6 +1558,8 @@ def main() -> int:
 
 
 def perform(a, brief: str, run: WorkerRun) -> int:
+    if getattr(a, "muse", False):
+        return run_muse(a, brief, run)  # Never inject the local preamble, KB, or automatic continuations.
     prepare_knowledge(a, brief, run)
     if wants_librarian(a) and wrap_up_requested(run.registry.stem):
         print("Wrapped up before the main worker started.")
@@ -1718,6 +1744,140 @@ def close_post(tid, title: str, ok: bool, started: float, run: WorkerRun, *, det
         run.queued_post = None
     except Exception as e:
         print(f"[worker] discord update failed: {e}", file=sys.stderr)
+
+
+MUSE_MODEL = "Muse (external)"
+
+
+def muse_result(record, reply):
+    status = reply["status"]
+    path = reply["path"].relative_to(ROOT).as_posix()
+    notes = []
+    if status == "unreported":
+        notes.append("No valid STATUS line at the start of the reply.")
+    if not reply["usage"]:
+        notes.append("No valid USAGE line at the end of the reply.")
+    if reply["owner_cleanup"] == "not_trashed":
+        notes.append("Muse said it did not or could not trash the owner's Gmail thread.")
+    elif reply["owner_cleanup"] == "unconfirmed":
+        notes.append("Owner-side Trash was not confirmed.")
+    if record.get("cleanup_note"):
+        notes.append(record["cleanup_note"])
+    elif not record.get("trashed_at"):
+        notes.append("Autarch Gmail Trash was not confirmed. Recheck with muse.py replies.")
+    body = reply["text"]
+    try:
+        muse.scrub(body, muse.load_credentials(), "reply preview")
+    except muse.MuseError:
+        body = "[Reply text withheld by the credential scan. See the local copy.]"
+    note = "\n".join(notes)
+    header = f"Muse STATUS: {status}\nSaved reply: {path}"
+    print("\n".join(filter(None, (header, note, body[:1500]))))
+    # Local result and principal mail are bounded. Discord receives the checked reply.
+    return status, "\n".join(filter(None, (header, note, body))), header + ("\n" + note if note else "")
+
+
+def run_muse(a, brief: str, run: WorkerRun) -> int:
+    """Use the standard detached wrapper, but never launch a local coding agent."""
+    run_id = run.registry.stem
+    os.environ["AUTARCH_WRAPUP_ID"] = run_id
+    run.record.update(pool="muse", model=MUSE_MODEL)
+    run.register()
+    started = time.time()
+    try:
+        stop, limit, poll, timeout = muse.pool_config()
+        with muse.state_lock():
+            run.check_queue_cancel()
+            access = muse.access_token()
+            tasks = muse.ledger()
+            for record in muse.agent_tasks(tasks, "muse"):
+                if record["status"] in muse.OPEN and muse.now() < muse.deadline_for(record, timeout):
+                    muse.collect(access, tasks, record)
+            muse.check_admission(tasks, stop, limit, timeout, muse.now())
+            args = argparse.Namespace(agent="muse", title=a.title, attach=a.attach, deadline=None, allow_paths=False)
+            record = muse.send(args, instructions=brief, access=access, run_id=run_id, timeout=timeout)
+    except muse.SendRefused as exc:
+        print(f"REFUSED: {exc}")
+        return 4
+    except (muse.MuseError, OSError, ValueError, KeyError, TypeError) as exc:
+        reason = f"{exc} " if isinstance(exc, muse.MuseError) else "Muse bridge input, state or provider response failed. "
+        print(f"{reason}For a rejected brief or attachment, rewrite for an outside agent and use ZIP-relative names.")
+        return 4
+    task_id = record["id"]
+    run.record["muse_task_id"] = task_id
+    run.register()
+    _record_worker_start("muse", started)
+    tid, title = open_post(a.title, MUSE_MODEL, "external", brief, run)
+    status, post, notice = "blocked", "", ""
+    rc = 1
+    try:
+        deadline = muse.deadline_for(record, timeout)
+        last_error = ""
+        refresh_at = time.monotonic() + 45 * 60
+        end_by = time.monotonic() + max(0, (deadline - muse.now()).total_seconds())
+        while True:
+            run.check_stop()
+            if wrap_up_requested(run_id) or (ROOT / "STOP").exists():
+                status = "polling_stopped"
+                notice = f"Muse polling stopped for task {task_id}. The email was not recalled. Use muse.py replies to collect it."
+                break
+            if time.monotonic() >= end_by or muse.now() >= deadline:
+                status = "timeout"
+                delivery = " Gmail never confirmed the send." if record["status"] in {"sending", "unknown"} else ""
+                note = f" Last poll: {last_error}" if last_error else ""
+                notice = f"Muse timed out waiting for task {task_id}.{delivery}{note} Use muse.py replies for a late reply."
+                break
+            try:
+                with muse.state_lock():
+                    tasks = muse.ledger()
+                    record = tasks[task_id]
+                    if not record.get("trashed_at"):
+                        if time.monotonic() >= refresh_at:
+                            access = muse.access_token()
+                            refresh_at = time.monotonic() + 45 * 60
+                        muse.collect(access, tasks, record)
+                    if mid := record.get("latest_reply_id"):
+                        status, post, notice = muse_result(record, muse.saved_reply(record, mid))
+                        rc = 0 if status == "done" else 1
+                        break
+                last_error = ""
+            except muse.ApiError as exc:
+                last_error = str(exc)
+                if exc.code == 401:
+                    refresh_at = 0
+                elif exc.code not in (408, 429, 500, 502, 503, 504):
+                    notice = f"Muse polling blocked for task {task_id}. {last_error} Recover with muse.py replies."
+                    break
+            except muse.MuseError as exc:
+                last_error = str(exc)
+                if "OAuth" in last_error or "mail access allowed" in last_error:
+                    notice = f"Muse polling blocked for task {task_id}. {last_error} Recover with muse.py replies."
+                    break
+            end = min(time.monotonic() + poll, end_by)
+            while (remaining := end - time.monotonic()) > 0:
+                run.check_stop()
+                if wrap_up_requested(run_id) or (ROOT / "STOP").exists():
+                    break
+                time.sleep(min(1, remaining))
+    except (OSError, ValueError, KeyError, TypeError):
+        notice = f"Muse polling blocked for task {task_id} by local state or an invalid response. Use muse.py replies."
+    finally:
+        run.record["muse_status"] = status
+        run.register()
+        if notice and not post:
+            print(notice)
+        if tid and (post or notice):
+            try:
+                discord.post_to(tid, post or notice)
+            except Exception:
+                print("[worker] could not post Muse result to #workflows.", file=sys.stderr)
+        if notice:
+            try:
+                worker_mail.send(STATE, "principal", notice, run_id, run_id)
+            except (OSError, worker_mail.MailError):
+                print("[worker] could not deliver Muse result by worker mail.", file=sys.stderr)
+        close_post(tid, title, rc == 0, started, run, detail=f" · Muse status {status}")
+    return rc
 
 
 def claude_lines(ev) -> list[str]:

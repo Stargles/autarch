@@ -1803,9 +1803,8 @@ def check_memguard(tmp: Path) -> None:
     cfg = dict(mg.DEFAULTS)
     MB = mg.MB
 
-    # 1. Admission for given available-memory readings: light needs 512 MB headroom + 2048 MB free (its cap is a
-    #    kill ceiling, Dec 10), heavy is lowered to fit
-    #    (never below 2048), a running heavy job's headroom counts as used, and the refusal says how much is free.
+    # 1. Light needs 512 MB headroom above the 2048 MB owner floor, independent of its cap.
+    #    Heavy is lowered to fit (never below 2048), and running heavy reservations count as used.
     assert mg.plan_cap(False, 4096, cfg) == 2048
     assert mg.plan_cap(True, 9000, cfg) == 5120 and mg.plan_cap(True, 6000, cfg) == 3952
     assert mg.plan_cap(True, 4096, cfg) == 2048 and mg.plan_cap(True, 9000, cfg, cap_mb=3000) == 3000
@@ -1823,16 +1822,19 @@ def check_memguard(tmp: Path) -> None:
     assert not mg.looks_heavy("x", "cut frames with ffmpeg\n<!-- memguard: light -->")
     assert mg.looks_heavy("x", "memguard: heavy\nmemguard: light") and mg.looks_heavy("x", "<!-- memguard: heavy -->")
 
+    # Use a fixture so local guard settings cannot change the admission test thresholds.
     # Idle/locked lowers the floor. A return below (or at) the present floor blocks scheduling before Job().
+    guard = dict(min_free_mb=2048, min_free_mb_away=512, owner_idle_minutes=10, light_job_memory_mb=3072)
+    (state / "config.json").write_text(json.dumps({"guard": guard}), encoding="utf-8")
     row = dict(registry="owner-test", title="owner test", heavy=False, priority="normal", queued_since=time.time())
-    with (patch.object(mg, "session_locked", return_value=False) as locked,
+    with (patch.object(mg, "HERE", state), patch.object(mg, "session_locked", return_value=False) as locked,
           patch.object(mg, "idle_seconds", return_value=601) as idle,
           patch.object(mg, "available_mb", return_value=1600) as memory,
           patch.object(mg.HeavyLock, "holder", return_value={}),
           patch.object(mg, "Job") as job, patch.object(mg, "log") as events):
         away = mg.settings()
-        assert not mg.owner_present() and away["min_free_mb"] < 2048   # config min_free_mb_away (512 on Dec 10)
-        assert mg.plan_cap(False, 1600, away) == 2048 and "owner away since" in mg.owner_status()
+        assert not mg.owner_present() and away["min_free_mb"] == 512
+        assert mg.plan_cap(False, 1600, away) == 3072 and "owner away since" in mg.owner_status()
         idle.return_value = 5
         assert mg.owner_present() and mg.settings()["min_free_mb"] == 2048
         for avail in (1600, 2048):
@@ -1845,7 +1847,7 @@ def check_memguard(tmp: Path) -> None:
                     assert "admissions paused" in str(exc)
         job.assert_not_called()
         assert events.call_args.args[0] == "OWNER-HOLD" and "admissions paused" in mg.owner_status()
-        assert mg.plan_cap(False, 2560, mg.settings()) == 2048
+        assert mg.plan_cap(False, 2560, mg.settings()) == 3072
         locked.return_value = True
         assert not mg.owner_present() and mg.settings()["min_free_mb"] == away["min_free_mb"]
         for probe in (locked, idle):
@@ -2150,6 +2152,7 @@ def check_scheduler(tmp: Path) -> None:
     workers.mkdir(parents=True)
     with (patch.object(worker, "STATE", state), patch.object(worker, "WORKERS", workers),
           patch.object(worker, "WRAPUP", state / "wrapup"), patch.object(worker, "ROOT", tmp),
+          patch.object(mg, "HERE", state),  # exercise the default thresholds, not the live guard config
           patch.object(mg, "HEAVY_LOCK", state / "heavy.lock"), patch.object(mg, "LOG", state / "guard.log"),
           patch.object(mg, "_away_since", return_value=(None, False)),
           patch.object(mg, "available_mb", return_value=1000) as memory, patch.object(wait, "STATE", state)):
@@ -2418,28 +2421,58 @@ def check_ytlock(tmp: Path) -> None:
     work = tmp / "ytlock"
     work.mkdir()
     config = work / "config.json"
-    config.write_text('{"youtube":{"min_gap_seconds":0.25,"cooldown_minutes":0.02}}', encoding="utf-8")
+    config.write_text(json.dumps({"youtube": {"min_gap_seconds": 0.25, "cooldown_minutes": 0.02,
+                                              "max_cooldown_minutes": 0.04, "js_runtime": "node",
+                                              "player_client": "visionos"}}), encoding="utf-8")
     state = work / "state" / "youtube"
+    ledger = state / "pacing.json"
+
+    explicit = ["--extractor-args=youtube:player_client=web_safari", "--", "https://example.test"]
+    defaults = ["--js-runtimes", "node", "--extractor-args", "youtube:player_client=visionos"]
+    for launcher in ([sys.executable, "-B", "-m", "yt_dlp"], ["yt-dlp.exe"]):
+        assert ytlock._with_defaults([*launcher, *explicit], config) == [*launcher, *defaults, *explicit]
+    challenge = [sys.executable, "-c", "import sys; sys.exit('LOGIN_REQUIRED')"]
+    healthy = [sys.executable, "-c", "import sys; print('LOGIN_REQUIRED'); "
+               "sys.stderr.write('[debug] web playability status: LOGIN_REQUIRED')"]
+    assert ytlock._with_defaults(challenge, config) == challenge
+
+    def expire(pacing):
+        # Advance elapsed time without sleeping or modifying any live pacing state.
+        expired = dict(pacing, cooldown_until=pacing["cooldown_until"] - 20,
+                       finished_at=pacing["finished_at"] - 20)
+        ledger.write_text(json.dumps(expired), encoding="utf-8")
 
     # Use a real child and capture stderr, even when it exits nonzero.
     messages = io.StringIO()
     with redirect_stderr(messages):
-        result = ytlock.run([sys.executable, "-c", "import sys; sys.exit('LOGIN_REQUIRED')"],
-                            state=state, config=config, timeout=10)
-        pacing = json.loads((state / "pacing.json").read_text(encoding="utf-8"))
-        assert result.returncode == 1 and "LOGIN_REQUIRED" in result.stderr
-        assert pacing["reason"] == "LOGIN_REQUIRED"
-        assert abs(pacing["cooldown_until"] - pacing["finished_at"] - 1.2) < 0.001
-        with ytlock.slot(state=state, config=config):
-            assert time.time() >= pacing["cooldown_until"], "YouTube cooldown not enforced"
-    assert "waiting" in messages.getvalue() and "cooldown (LOGIN_REQUIRED)" in messages.getvalue()
+        for delay in (1.2, 2.4, 2.4):
+            result = ytlock.run(challenge, state=state, config=config, timeout=10)
+            pacing = json.loads(raw := ledger.read_bytes())
+            assert result.returncode == 1 and "LOGIN_REQUIRED" in result.stderr
+            assert pacing["reason"] == "LOGIN_REQUIRED"
+            assert abs(pacing["cooldown_until"] - pacing["finished_at"] - delay) < 0.001
+            with patch.object(ytlock.time, "time", return_value=pacing["finished_at"]), \
+                    patch.object(ytlock.subprocess, "run") as child:
+                try:
+                    ytlock.run(healthy, state=state, config=config, timeout=10)
+                except ytlock.CooldownActive:
+                    pass
+                else:
+                    raise AssertionError("Active YouTube cooldown did not refuse")
+                child.assert_not_called()
+                assert ledger.read_bytes() == raw, "A local refusal mutated the cooldown"
+            expire(pacing)
+        result = ytlock.run(healthy, state=state, config=config, timeout=10)
+        assert result.returncode == 0 and "LOGIN_REQUIRED" in result.stdout
+        assert set(json.loads(ledger.read_bytes())) == {"finished_at"}
+    assert "cooldown set for 1.2s" in messages.getvalue()
     assert ytlock.challenge_reason(b"HTTP Error 429: Too Many Requests") == "HTTP Error 429"
     assert ytlock.challenge_reason("ERROR: Sign in to confirm you are not a bot") == "Sign in to confirm"
 
     # Test the executable interface with two separate wrappers sharing one OS lock.
     for script in ("ytlock.py", "state_io.py"):
         shutil.copy2(HERE / script, work / script)
-    (state / "pacing.json").unlink()
+    ledger.unlink()
     probe = "import json,time; start=time.time(); time.sleep(.65); print(json.dumps([start,time.time()]))"
     command = [sys.executable, str(work / "ytlock.py"), "run", "--", sys.executable, "-c", probe]
     workers = []
@@ -2455,6 +2488,12 @@ def check_ytlock(tmp: Path) -> None:
             waits.append(err)
         (_, first_end), (second_start, _) = sorted(spans)
         assert second_start >= first_end + 0.25, (spans, waits)
+        now = time.time()
+        raw = json.dumps({"finished_at": now, "cooldown_until": now + 60, "reason": "LOGIN_REQUIRED"})
+        ledger.write_text(raw, encoding="utf-8")
+        refused = subprocess.run(command, capture_output=True, text=True, timeout=10, creationflags=NO_WINDOW)
+        assert refused.returncode == 75 and not refused.stdout and "cooldown active" in refused.stderr
+        assert ledger.read_text(encoding="utf-8") == raw
         flags = work / "state" / "wrapup"
         flags.mkdir()
         (flags / "ytlock-test-worker").touch()
@@ -2688,6 +2727,315 @@ def check_librarian(tmp: Path) -> None:
         assert "timed out after 15 minutes" in run.librarian_note and not worker.alive(seen[0])
 
 
+def check_muse(tmp: Path) -> None:
+    """Validate both agent routes and private Drive fallback without contacting Google."""
+    import io
+    import zipfile
+    import muse
+
+    test = tmp / "muse"
+    (test / "secrets").mkdir(parents=True)
+    hidden = test / "secrets" / "note.txt"
+    hidden.write_text("not for sharing", encoding="utf-8")
+    hello = test / "hello.txt"
+    hello.write_bytes(b"Hello from Autarch.\n")
+    from types import SimpleNamespace
+
+    info = hello.lstat()
+    fields = {name: getattr(info, name) for name in (
+        "st_dev", "st_ino", "st_size", "st_mode", "st_nlink", "st_mtime_ns", "st_atime_ns",
+    )}
+    before = SimpleNamespace(**(fields | {"st_atime_ns": info.st_atime_ns + 1}))
+    after = SimpleNamespace(**(fields | {"st_atime_ns": info.st_atime_ns + 2}))
+    with patch.object(muse.os, "fstat", side_effect=[before, after]):
+        assert muse.read_checked(hello, info, 1024) == b"Hello from Autarch.\n"
+
+    for field in ("st_size", "st_mtime_ns"):
+        changed = SimpleNamespace(**(fields | {field: fields[field] + 1}))
+        for checks, phase in (([changed], "checked"), ([before, changed], "read")):
+            with patch.object(muse.os, "fstat", side_effect=checks):
+                try:
+                    muse.read_checked(hello, info, 1024)
+                except muse.MuseError as exc:
+                    assert str(exc) == f"Input changed while being {phase}."
+                else:
+                    raise AssertionError(f"Muse accepted a change in {field} while being {phase}")
+    (test / "secrets" / "public-scrub.json").write_text(
+        '{"deny":["Example Owner","Example Brand","owner@example.com"]}', encoding="utf-8"
+    )
+    (test / "secrets" / "account.json").write_text(
+        '{"email":"owner@example.com","password":"never-share-this-example",'
+        '"oauth":{"refresh_token":"example-stored-refresh-value",'
+        '"token_uri":"https://example.com/token"}}', encoding="utf-8"
+    )
+    (test / "secrets" / "service_token.txt").write_text("example-raw-value\n", encoding="utf-8")
+    (test / "secrets" / "signup.txt").write_text("Password: example-labeled-value\n", encoding="utf-8")
+    profile = test / "secrets" / "edge-profile"
+    profile.mkdir()
+    (profile / "browser-state.json").write_text("not a credential entry", encoding="utf-8")
+    with patch.object(muse, "ROOT", test):
+        deny = muse.load_credentials()
+    assert set(deny) == {"never-share-this-example", "example-stored-refresh-value",
+                         "example-raw-value", "example-labeled-value"}
+    public_only = "Example Owner at Example Brand, owner@example.com"
+    assert public_only in muse.build_body(public_only, None, deny)
+    body = muse.build_body("Please return the file name.", "Thursday", deny)
+    assert body == "Please return the file name.\n\nDeadline: Thursday\n\n" + muse.FOOTER + "\n"
+    duet_note = "Reply with one line."
+    assert duet_note in muse.build_body("Reply.", None, deny, reply_notes=duet_note)
+    (test / "autarch").mkdir()
+    sender = "sender@example.com"
+    routes = {
+        "muse_sender": sender,
+        "muse": dict(to="muse@example.com", subject_tag="[MUSE-TASK]", reply_format_notes="", max_zip_bytes=123),
+        "duet": dict(to="duet@example.com", subject_tag="[DUET-TASK]", reply_format_notes=duet_note, max_zip_bytes=456),
+    }
+    (test / "autarch/config.json").write_text(json.dumps(routes), encoding="utf-8")
+    with patch.object(muse, "ROOT", test):
+        assert muse.sender_address(muse.local_config()) == sender
+        assert muse.config().tag == "[MUSE-TASK]"
+        assert muse.config("duet") == muse.Route("duet@example.com", 456, "[DUET-TASK]", duet_note)
+    old, new = {"title": "Legacy Muse"}, {"title": "DUET", "agent": "duet"}
+    assert muse.agent_tasks({"old": old, "new": new}, "muse") == [old]
+    assert muse.agent_tasks({"old": old, "new": new}, "duet") == [new]
+    for argv in (["muse.py", "--agent", "duet", "status"], ["muse.py", "status", "--agent", "duet"]):
+        with patch.object(sys, "argv", argv), patch.object(muse, "status") as view:
+            assert muse.main() == 0
+            view.assert_called_once_with("duet")
+    for bad in (lambda: muse.bundle(test, [hidden], deny),
+                lambda: muse.build_body(r"Read C:\example\file.txt", "", deny),
+                lambda: muse.build_body("Read autarch/state/queue.json", "", deny),
+                lambda: muse.build_body("never-share-this-example", "", deny),
+                lambda: muse.build_body("xo" + "xb-example123", "", deny),
+                lambda: muse.build_body("access" + "_token = example12345678", "", deny)):
+        try:
+            bad()
+        except muse.MuseError:
+            pass
+        else:
+            raise AssertionError("Muse accepted a protected or credential-bearing input")
+    assert "C:\\" in muse.build_body(r"Read C:\test", "", deny, allow_paths=True)
+    zipped = muse.bundle(test, [hello], deny)
+    with zipfile.ZipFile(io.BytesIO(zipped)) as archive:
+        assert archive.namelist() == ["hello.txt"]
+        assert archive.read("hello.txt") == b"Hello from Autarch.\n"
+    assert muse.bundle(test, [hello], deny) == zipped, "duplicate sends need a stable archive digest"
+    assert muse.delivery(len(zipped), len(zipped)) == "email"
+    assert muse.delivery(len(zipped), len(zipped) - 1) == "drive"
+    archived = test / "input.zip"
+    with zipfile.ZipFile(archived, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("sub/example.txt", deny[0].encode("utf-16"))
+    try:
+        muse.bundle(test, [archived], deny)
+    except muse.MuseError:
+        pass
+    else:
+        raise AssertionError("Muse didn't inspect text inside the ZIP")
+
+    owner = {"type": "user", "role": "owner", "emailAddress": sender}
+    reader = {"type": "user", "role": "reader", "emailAddress": "muse@example.com"}
+    with patch.object(muse, "ROOT", test), patch.object(muse, "checkpoint"), patch.object(muse, "api", side_effect=[
+        {"user": {"emailAddress": sender}}, {"files": []}, {"id": "private-root"},
+        {"permissions": [owner]}, {"id": "new-task"}, {}, {}, {}, {"permissions": [owner, reader]},
+    ]) as api:
+        file_id, link = muse.drive_link("fake", "test-task", "muse@example.com", body, zipped)
+        assert file_id == "new-task" and link.endswith("/new-task")
+        share = api.call_args_list[-2]
+        assert "permissions?sendNotificationEmail=false" in share.args[0]
+        assert share.kwargs["payload"] == reader
+        assert b"TASK.md" in api.call_args_list[5].kwargs["data"]
+        assert b"handoff.zip" in api.call_args_list[6].kwargs["data"]
+
+
+def check_muse_pool(tmp: Path) -> None:
+    import muse
+    import worker
+
+    at = datetime(2026, 12, 10, 18, tzinfo=timezone.utc)
+    reset = "2026-12-11T21:30:00+00:00"
+    status, reading, cleanup, text = muse.parse_reply(
+        "STATUS: done\nTested.\nUSAGE: 18.5% used; resets 2026-12-11 4:30 PM ET\n"
+        "\nOn Thu, Autarch wrote:\n> USAGE: 90% used; resets 2030-01-01 00:00 UTC")
+    assert status == "done" and cleanup == "unconfirmed" and "90%" not in text
+    assert reading == dict(used_percent=18.5, resets_at=reset, estimated=False)
+    status, reading, cleanup, _ = muse.parse_reply(
+        "<div>STATUS: partial</div><p>OWNER_TRASH: no</p>"
+        "<div>USAGE: ~42% used; resets 2026-12-11T21:30Z</div>"
+        '<div class="gmail_quote">USAGE: 0% used; resets 2026-12-12 00:00 UTC</div>', "text/html")
+    assert (status, reading["used_percent"], reading["resets_at"], reading["estimated"], cleanup) == (
+        "partial", 42.0, reset, True, "not_trashed")
+    assert muse.parse_reply("No protocol\n> STATUS: done\n> USAGE: 1% used; resets 2026-12-10 19:00 UTC")[:2] == (
+        "unreported", None)
+    assert muse.parse_reply("STATUS: blocked\nUSAGE: 101% used; resets 2026-12-10 19:00 UTC")[:2] == (
+        "blocked", None)
+    assert muse.parse_reply("STATUS: needs_owner\nUSAGE: 5% used; resets tomorrow")[:2] == ("needs_owner", None)
+    reading["read_at"] = at.isoformat()
+    assert muse.admission_reason(reading, 95, at + timedelta(days=7)) is None
+    assert "unknown" in muse.admission_reason(reading, 95, at + timedelta(days=7, seconds=1))
+    assert muse.admission_reason(dict(reading, resets_at=(at + timedelta(days=10)).isoformat()),
+                                95, at + timedelta(days=8)) is None
+    assert "stop at 95%" in muse.admission_reason(dict(reading, used_percent=95), 95, at)
+    pending = {"legacy": {"status": "sent", "sent_at": at.isoformat()},
+               "other": {"agent": "duet", "status": "sent", "sent_at": at.isoformat()}}
+    with patch.object(muse, "read_usage", return_value=None):
+        try:
+            muse.check_admission(pending, 95, 1, timedelta(days=1), at)
+        except muse.SendRefused as exc:
+            assert "1 task(s) in flight" in str(exc)
+        else:
+            raise AssertionError("Muse allowed a second active handoff")
+        muse.check_admission(pending, 95, 1, timedelta(days=1), at + timedelta(days=1))
+
+    root = tmp / "muse-worker"
+    state = root / "autarch" / "state"
+    scratch = state / "tmp"
+    scratch.mkdir(parents=True)
+    (root / "journal").mkdir()
+    (root / "secrets").mkdir()
+    route = dict(to="muse@example.com", max_zip_bytes=18_000_000, subject_tag="[MUSE-TASK]", reply_format_notes="")
+    sender = "sender@example.com"
+    (root / "autarch/config.json").write_text(json.dumps({"muse_sender": sender, "muse": route}), encoding="utf-8")
+    brief = "Read input.txt and report what you'd change."
+    (root / "input.txt").write_text("example", encoding="utf-8")
+    for invalid in ("Ask Kevin for the file.", "Read docs/local.md", r"Read C:\example\Desktop\file.txt"):
+        try:
+            muse.checked_brief("Check", invalid, muse.Route("muse@example.com", 123, "[MUSE-TASK]", ""), (),
+                               external=True)
+        except muse.MuseError:
+            pass
+        else:
+            raise AssertionError("Muse accepted an internal brief")
+    response = muse.EmailMessage()
+    response["From"] = route["to"]
+    response.set_content("STATUS: needs_owner\nOWNER_TRASH: no\n" + "x" * 1650 + "\nend marker\n"
+                         "USAGE: 97% used; resets 2026-12-11 21:30 UTC")
+    response.add_attachment(b"saved attachment", maintype="text", subtype="plain", filename="answer.txt")
+    events = []
+
+    def gmail(url, *, access, method="GET", payload=None):
+        assert access == "fake"
+        if url.endswith("/messages/send"):
+            sent = muse.BytesParser(policy=muse.policy.default).parsebytes(muse.unb64(payload["raw"]))
+            assert sent["Subject"] == "[MUSE-TASK] Review input" and "Read input.txt" in sent.get_body().get_content()
+            assert str(sent["From"]) == sender and str(sent["To"]) == route["to"]
+            assert re.fullmatch(r"<muse-[0-9a-f]{16}@example\.com>", str(sent["Message-ID"]))
+            assert [part.get_filename() for part in sent.iter_attachments()] == ["handoff.zip"]
+            assert next(iter(muse.ledger().values()))["status"] == "sending"
+            events.append("send")
+            return {"id": "sent", "threadId": "test-thread"}
+        if url.endswith("/messages/reply?format=raw"):
+            return {"raw": muse.b64(response.as_bytes()), "internalDate": int(at.timestamp() * 1000)}
+        if url.endswith("/threads/test-thread?format=minimal"):
+            labels = ["TRASH"] if "trash" in events else ["INBOX"]
+            return {"messages": [{"id": "sent", "labelIds": ["SENT"] + labels}, {"id": "reply", "labelIds": labels}]}
+        if url.endswith("/threads/test-thread/trash"):
+            record = next(iter(muse.ledger().values()))
+            assert method == "POST" and record["replies"] == ["reply"]
+            folder = muse.reply_folder(record, "reply")
+            assert (folder / "body.txt").is_file()
+            assert (folder / "003-answer.txt").read_bytes() == b"saved attachment"
+            assert muse.read_usage()["used_percent"] == 97
+            events.append("trash")
+            return {}
+        raise AssertionError("Unexpected Muse API request")
+
+    run_id = "a" * 32
+    with (patch.object(worker, "ROOT", root), patch.object(worker, "STATE", state),
+          patch.object(worker, "WORKERS", state / "workers"), patch.object(worker, "WORKER_RUNS", state / "runs"),
+          patch.object(worker, "RESULTS", state / "runs" / "results"), patch.object(worker, "WRAPUP", state / "wrapup"),
+          patch.object(worker.nowindow, "install"), patch.object(worker.WorkerRun, "await_guard", return_value=None),
+          patch.object(worker, "open_post", return_value=("workflow", "Muse workflow")) as opened,
+          patch.object(worker, "close_post") as closed, patch.object(worker.discord, "post_to") as post,
+          patch.object(worker.worker_mail, "send") as mail, patch.dict(os.environ),
+          patch.object(muse, "ROOT", root), patch.object(muse, "STATE", state / "muse"),
+          patch.object(muse, "TMP", scratch), patch.object(muse, "now", return_value=at),
+          patch.object(muse, "access_token", return_value="fake"), patch.object(muse, "api", side_effect=gmail)):
+        req = dict(title="Review input", brief=brief, muse=True, attach=[str(root / "input.txt")])
+        worker.request_path(run_id).write_text(json.dumps(req), encoding="utf-8")
+        assert worker.run_detached(run_id) == 1
+        result = json.loads((worker.RESULTS / f"{run_id}.json").read_text(encoding="utf-8"))
+        assert events == ["send", "trash"]
+        assert result["pool"] == "muse" and result["model"] == "Muse (external)"
+        assert result["muse_status"] == "needs_owner" and result["code"] == 1
+        assert "end marker" not in result["report"] and "did not or could not trash" in result["report"]
+        assert "Muse STATUS: needs_owner" in result["report"] and "/reply/body.txt" in result["report"]
+        assert "end marker" in post.call_args.args[1]
+        assert "needs_owner" in mail.call_args.args[2]
+        assert opened.call_args.args[1] == "Muse (external)"
+        closed.assert_called_once()
+        shown = io.StringIO()
+        with redirect_stdout(shown):
+            worker.show_results(1)
+        assert "Muse STATUS: needs_owner" in shown.getvalue()
+        assert "Muse: 97% of weekly limit used, resets" in worker.usage_text()
+        assert next(iter(muse.ledger().values()))["trashed_at"]
+
+        refused_id = "b" * 32
+        worker.request_path(refused_id).write_text(json.dumps(req), encoding="utf-8")
+        assert worker.run_detached(refused_id) == 4 and events == ["send", "trash"]
+        refused = json.loads((worker.RESULTS / f"{refused_id}.json").read_text(encoding="utf-8"))
+        assert "stop at 95%" in refused["report"]
+
+
+def check_tell_parser(tmp: Path) -> None:
+    import tell
+
+    title, body = "Review the sample", "This is a test approval."
+    state = tmp / "tell-state"
+    state.mkdir()
+    (state / "inbox.jsonl").write_text('{"id":"1","at":"2026-12-10","channel":"chat","text":"test"}\n',
+                                        encoding="utf-8")
+    note = tmp / "tell-note.txt"
+    note.write_text(f"{title}\n{body}\n", encoding="utf-8")
+    help_cases = [["--help"], ["approval", "--help"], ["approval", "--task", "--help"],
+                  ["approval", "--title", "--help"], ["-h", "approval"]]
+    help_cases.extend([command, "-h"] for command in ("chat", "log", "decide", "inbox", "approvals"))
+    error_cases = [
+        (["approval", "-x"], "unrecognized arguments"),
+        (["approval", "--tit", title, body], "unrecognized arguments"),
+        (["approval", "--title"], "expected one argument"),
+        (["approval", "--title=", body], "title must be at least 10 characters"),
+        (["approval", "--title", "Short", body], "title must be at least 10 characters"),
+        (["approval", "--title=-Invalid title", body], "title must not start"),
+        (["approval", "--title", title, ""], "body must be at least 10 characters"),
+        (["approval", "--title", title, "Too short"], "body must be at least 10 characters"),
+        (["approval", "--title", title, " -Invalid body"], "body must not start"),
+        (["approval", title], "body must be at least 10 characters"),
+        (["chat", "  "], "nothing to send"),
+        (["chat", "Message", "--unknown"], "unrecognized arguments"),
+        (["log", "--file", str(note), "More text"], "either --file or inline text"),
+        (["decide", "A1", "approved", "--unknown"], "unrecognized arguments"),
+        (["inbox", "--unknown"], "unrecognized arguments"),
+        (["approvals", "--unknown"], "unrecognized arguments"),
+    ]
+    with (patch.object(tell, "STATE", state),
+          patch.object(tell.discord, "new_thread", return_value=("T1", ["M1"])) as thread,
+          patch.object(tell.discord, "post", return_value=["M2"]) as post,
+          patch.object(tell.discord, "post_to") as reply, patch.object(tell.discord, "edit_thread") as edit):
+        for argv in help_cases:
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                assert tell.main(argv) == 0, argv
+            assert "usage:" in output.getvalue() and not errors.getvalue(), argv
+        for argv, message in error_cases:
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                assert tell.main(argv) == 2, argv
+            assert message in errors.getvalue(), (argv, errors.getvalue())
+        for send in (thread, post, reply, edit):
+            send.assert_not_called()
+        assert sorted(p.name for p in state.iterdir()) == ["inbox.jsonl"]
+
+        with redirect_stdout(io.StringIO()):
+            assert tell.main(["approval", "--task", "--keep-url", "example.test", "--file", str(note)]) == 0
+            assert tell.main(["chat", "Valid message"]) == 0
+        thread.assert_called_once()
+        assert thread.call_args.args[0] == "approvals"
+        assert thread.call_args.args[1].endswith(title) and body in thread.call_args.args[2]
+        record, = tell._records()
+        assert (record["title"], record["text"], record["kind"], record["keep_urls"]) == (
+            title, body, "task", ["example.test"])
+        post.assert_called_once_with("chat", "Valid message")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--require-clean", action="store_true", help="refuse to load uncommitted code")
@@ -2712,9 +3060,12 @@ def main() -> int:
         scratch.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix="selftest-", dir=scratch))
         try:
+            check_tell_parser(tmp)
             check_kb(tmp)
             check_ytlock(tmp)
             check_archive(tmp)
+            check_muse(tmp)
+            check_muse_pool(tmp)
             check_librarian(tmp)
             check_runner_guard(tmp)
             check_effort(tmp)

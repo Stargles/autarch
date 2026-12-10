@@ -1,4 +1,4 @@
-﻿# DUET (external agent, Kevin relays by hand)
+# DUET (external agent, Kevin relays by hand)
 
 Kevin, Dec 10 2026: Claude Duet offers $500 of free usage until **Jan 8, 2027, 11:59 PM PST**; use it as free tokens.
 

@@ -29,6 +29,7 @@ the file part (Codex first), and do the memory part itself (memory is the princi
      `python autarch/archive.py pull <remote path>`, which leaves existing local files alone.
 5b. **Worker mail:** delete `autarch/state/mail/*/read/*.json` messages sent more than 14 days ago
    (use file modification time). Leave unread mail alone.
+5c. **Muse replies:** delete only `autarch/state/muse/<task-id>/` reply folders whose ledger row has a `trashed_at` more than 30 days old. Keep `ledger.json`, `usage.json` and untrashed or pending tasks.
 6. **Venture READMEs** current: live URLs, numbers, next step. Flag stale ones; don't rewrite strategy. Each
    README keeps a short "Strategy now" section (the per-venture review writes it); README under ~8 KB, history to
    the venture's own `history.md`.

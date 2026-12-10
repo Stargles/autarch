@@ -30,16 +30,44 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CHALLENGES = ("LOGIN_REQUIRED", "HTTP Error 429", "Sign in to confirm")
 
 
-def _settings(config):
+def _youtube_config(config):
     try:
-        youtube = json.loads(config.read_text(encoding="utf-8")).get("youtube", {})
+        return json.loads(Path(config).read_text(encoding="utf-8")).get("youtube", {})
     except FileNotFoundError:
-        youtube = {}
+        return {}
+
+
+def _settings(config):
+    youtube = _youtube_config(config)
     gap = float(youtube.get("min_gap_seconds", 8))
     cooldown = 60 * float(youtube.get("cooldown_minutes", 30))
-    if not all(math.isfinite(value) and value >= 0 for value in (gap, cooldown)):
+    ceiling = 60 * float(youtube.get("max_cooldown_minutes", 120))
+    if not all(math.isfinite(value) and value >= 0 for value in (gap, cooldown, ceiling)):
         raise ValueError("YouTube gap and cooldown must be finite and nonnegative")
-    return gap, cooldown
+    return gap, cooldown, max(cooldown, ceiling)
+
+
+def _with_defaults(command, config):
+    """Prepend yt-dlp defaults so explicit command-line options still win."""
+    executable = Path(command[0]).name.lower().removesuffix(".exe")
+    if executable in {"yt-dlp", "yt-dlp_x86", "yt-dlp_arm64"}:
+        end = 1
+    elif re.fullmatch(r"python(?:\d+(?:\.\d+)?)?|py", executable):
+        end = next((i + 2 for i, arg in enumerate(command[:-1])
+                    if arg == "-m" and command[i + 1] == "yt_dlp"
+                    and all(flag in {"-B", "-I", "-s", "-S", "-u", "-E"} for flag in command[1:i])), 0)
+    else:
+        end = 0
+    if not end:
+        return command
+    youtube = _youtube_config(config)
+    defaults = []
+    if runtime := youtube.get("js_runtime"):
+        defaults += ["--js-runtimes", runtime]
+    if client := youtube.get("player_client"):
+        # yt-dlp replaces an earlier whole extractor-args block for the same key.
+        defaults += ["--extractor-args", f"youtube:player_client={client}"]
+    return [*command[:end], *defaults, *command[end:]]
 
 
 def _say(message):
@@ -71,19 +99,29 @@ def challenge_reason(*outputs):
     for output in outputs:
         if isinstance(output, bytes):
             output = output.decode("utf-8", errors="replace")
-        if output:
-            folded = output.casefold()
+        for line in (output or "").splitlines():
+            folded = line.lstrip().casefold()
+            # Debug logs may report a rejected player client before another works.
+            if folded.startswith("[debug]"):
+                continue
             for marker in CHALLENGES:
                 if marker.casefold() in folded:
                     return marker
     return None
 
 
+class CooldownActive(RuntimeError):
+    """A local refusal. No command ran and the pacing ledger was not changed."""
+
+    def __init__(self, remaining):
+        super().__init__(f"YouTube cooldown active. Try again in {math.ceil(remaining)}s.")
+
+
 class _Slot:
     reason = None
 
     def observe(self, *outputs):
-        """Record a challenge from captured stdout, stderr, or partial timeout output."""
+        """Record a challenge from diagnostics, not from video metadata or subtitles."""
         self.reason = self.reason or challenge_reason(*outputs)
 
 
@@ -95,9 +133,9 @@ def slot(*, state=STATE, config=CONFIG, checkpoint=lambda: None):
     before exiting. run() does this automatically and is preferable for subprocesses.
     """
     state = Path(state)
-    gap, cooldown = _settings(Path(config))
+    gap, cooldown, ceiling = _settings(config)
     ledger = state / "pacing.json"
-    reported = set()
+    reported_until = None
     while True:
         with _locked(state, checkpoint):
             try:
@@ -106,8 +144,10 @@ def slot(*, state=STATE, config=CONFIG, checkpoint=lambda: None):
                 pacing = {}
             now = time.time()
             cool_until = pacing.get("cooldown_until", 0)
+            if cool_until > now:
+                raise CooldownActive(cool_until - now)
             gap_until = pacing.get("finished_at", 0) + gap
-            if now >= max(cool_until, gap_until):
+            if now >= gap_until:
                 checkpoint()
                 lease = _Slot()
                 try:
@@ -116,32 +156,34 @@ def slot(*, state=STATE, config=CONFIG, checkpoint=lambda: None):
                     end = time.time()
                     next_pacing = {"finished_at": end}
                     if lease.reason and cooldown:
-                        next_pacing.update(cooldown_until=end + cooldown, reason=lease.reason)
+                        previous = (round(cool_until - pacing.get("finished_at", 0), 3)
+                                    if cool_until else 0)
+                        delay = min(ceiling, max(cooldown, 2 * previous))
+                        next_pacing.update(cooldown_until=end + delay, reason=lease.reason)
                     scratch = state.parent / "tmp" if state == STATE else state
                     atomic_write(ledger, json.dumps(next_pacing) + "\n", scratch)
                     if lease.reason and cooldown:
-                        _say(f"cooldown set for {cooldown:g}s ({lease.reason}).")
+                        _say(f"cooldown set for {delay:g}s ({lease.reason}).")
                 return
         # Do not hold the file lock during pacing. Each waiting process can see why.
-        reason, until = ("cooldown", cool_until) if cool_until > now else ("minimum gap", gap_until)
-        if (reason, until) not in reported:
-            detail = f" ({pacing['reason']})" if reason == "cooldown" else ""
-            _say(f"waiting {until - now:.1f}s for YouTube {reason}{detail}.")
-            reported.add((reason, until))
+        if gap_until != reported_until:
+            _say(f"waiting {gap_until - now:.1f}s for YouTube minimum gap.")
+            reported_until = gap_until
         # Check for worker wrap-up while waiting without keeping other callers out.
-        time.sleep(min(1, max(0, until - time.time())))
+        time.sleep(min(1, max(0, gap_until - time.time())))
 
 
 def run(command, *, timeout=None, **slot_options):
     """Run a command with captured UTF-8 output, without a new Windows console."""
+    command = _with_defaults(command, slot_options.get("config", CONFIG))
     with slot(**slot_options) as lease:
         try:
             result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",
                                     timeout=timeout, creationflags=NO_WINDOW)
         except subprocess.TimeoutExpired as exc:
-            lease.observe(exc.stdout, exc.stderr)
+            lease.observe(exc.stderr)
             raise
-        lease.observe(result.stdout, result.stderr)
+        lease.observe(result.stderr)
     return result
 
 
@@ -173,6 +215,9 @@ def main(argv=None):
     except KeyboardInterrupt:
         _say("interrupted")
         return 130
+    except CooldownActive as exc:
+        _say(str(exc))
+        return 75
     except (OSError, ValueError, _Wrapup) as exc:
         _say(str(exc))
         return 1

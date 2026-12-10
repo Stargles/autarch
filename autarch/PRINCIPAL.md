@@ -133,6 +133,7 @@ claims. Never put credentials in the repo; never print secrets into Discord.
   Check `--usage` for local cycle spend. The pool stays off until Kevin confirms the key belongs to the
   linked Console organization with no paid fallback (no payment method, purchased credits, auto-reload
   or invoicing). Match `claude_api.cycle_day` to the renewal day and recheck before changing the key or billing.
+- **Muse workers** (external agent by email): `python autarch/worker.py --muse --title "..." --file brief.md [--attach path ...]`. Use a standalone brief with no local paths or secrets. Check `--usage` for its weekly limit.
 - **Briefs:** each brief is complete on its own (the worker has none of your context): goal,
   the files or folders it may write (disjoint from any other running worker), acceptance
   criteria you will check, and "finish fully before returning; leave no background process

@@ -18,10 +18,13 @@
   python autarch/tell.py log "text"        #executive-log; normally the runner posts your
                                            session report there, so you rarely need this
   Text may also come from a file:  tell.py chat --file note.md
+  Without --title, use the first line for the approval title and the rest for the body.
+  Approval titles and bodies both need at least 10 characters and cannot start with '-'.
   Kevin's replies inside an approval post reach you as OWNER MESSAGE, labelled with its id.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import time
@@ -33,10 +36,15 @@ import discord  # noqa: E402
 STATE = Path(__file__).resolve().parent / "state"
 
 
-def _text(args: list[str]) -> str:
-    if args[:1] == ["--file"]:
-        return Path(args[1]).read_text(encoding="utf-8")
-    return " ".join(args)
+def _text(args: argparse.Namespace, parser: argparse.ArgumentParser) -> str:
+    if args.file is None:
+        return " ".join(args.text).strip()
+    if args.text:
+        parser.error("use either --file or inline text, not both")
+    try:
+        return args.file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        parser.error("cannot read --file as UTF-8 text")
 
 
 def _append(name: str, rec: dict) -> None:
@@ -80,30 +88,7 @@ def _save_records(recs: list[dict]) -> None:
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs), encoding="utf-8")
 
 
-def approval(args: list[str]) -> int:
-    task = "--task" in args
-    args = [a for a in args if a != "--task"]
-    keep_urls: list[str] = []   # URL substrings of browser tabs this task needs left open
-    while "--keep-url" in args:
-        i = args.index("--keep-url")
-        if i + 1 >= len(args):
-            print("--keep-url needs a URL substring")
-            return 2
-        keep_urls.append(args[i + 1])
-        args = args[:i] + args[i + 2:]
-    title = None
-    if "--title" in args:
-        i = args.index("--title")
-        title = args[i + 1]
-        args = args[:i] + args[i + 2:]
-    text = _text(args).strip()
-    if not title:
-        title, _, text = text.partition("\n")
-        text = text.strip() or title
-    title = (title or "").strip()
-    if not title:
-        print("an approval needs a title")
-        return 2
+def approval(title: str, text: str, *, task: bool, keep_urls: list[str]) -> int:
     aid = time.strftime("A%Y%m%d-%H%M%S")
     taken = {r["id"] for r in _records()}
     base, n = aid, 1
@@ -156,23 +141,53 @@ def list_open() -> int:
 
 
 def main(argv: list[str]) -> int:
-    if not argv or argv[0] not in {"log", "chat", "approval", "approvals", "decide", "inbox"}:
-        print(__doc__)
-        return 2
+    commands = {"log", "chat", "approval", "approvals", "decide", "inbox"}
+    # Help wins even after a malformed option or a positional argument.
+    help_requested = any(arg in {"--help", "-h"} for arg in argv)
+    if help_requested or not argv or argv[0] not in commands:
+        print("usage: tell.py <command> [arguments]\n\n" + __doc__)
+        return 0 if help_requested else 2
     kind, rest = argv[0], argv[1:]
+    parser = argparse.ArgumentParser(prog=f"tell.py {kind}", allow_abbrev=False)
+    if kind in {"chat", "log", "approval"}:
+        parser.add_argument("--file", type=Path)
+        parser.add_argument("text", nargs="*")
+    if kind == "approval":
+        parser.add_argument("--title")
+        parser.add_argument("--task", action="store_true")
+        parser.add_argument("--keep-url", action="append", default=[])
+    elif kind == "decide":
+        parser.add_argument("id")
+        parser.add_argument("outcome", choices=MARK)
+        parser.add_argument("note", nargs="*")
+    try:
+        args = parser.parse_intermixed_args(rest)
+        if kind in {"chat", "log", "approval"}:
+            text = _text(args, parser)
+        if kind == "approval":
+            title = args.title
+            if title is None:
+                title, _, text = text.partition("\n")
+            title, text = title.strip(), text.strip()
+            for field, value in (("title", title), ("body", text)):
+                if value.startswith("-"):
+                    parser.error(f"approval {field} must not start with '-'")
+                if len(value) < 10:
+                    parser.error(f"approval {field} must be at least 10 characters")
+        elif kind in {"chat", "log"} and not text:
+            parser.error("nothing to send")
+    except SystemExit as exc:
+        return exc.code
+
     if kind == "inbox":
         inbox()
         return 0
     if kind == "approval":
-        return approval(rest)
+        return approval(title, text, task=args.task, keep_urls=args.keep_url)
     if kind == "decide":
-        return decide(rest)
+        return decide([args.id, args.outcome, *args.note])
     if kind == "approvals":
         return list_open()
-    text = _text(rest).strip()
-    if not text:
-        print("nothing to send")
-        return 2
     ids = discord.post(kind, text)
     _append("outbox.jsonl", {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "channel": kind, "text": text, "messages": ids})
     print(f"posted to #{kind} ({len(ids)} message(s))")

@@ -65,6 +65,7 @@
     },
     "poll_seconds": 20
   },
+  "muse_sender": "sender@example.com",
   "public_mirror": {
     "_comment": "Optional: scripted public mirror (autarch/public_sync.py). Leave path empty to use ../autarch-public.",
     "path": "",
