@@ -101,9 +101,10 @@ claims. Never put credentials in the repo; never print secrets into Discord.
   deploying, or driving a browser, stop and brief a worker instead.
 - To correct or ask a running worker, use `python autarch/msg.py send <run id> "..."` and read replies
   with `python autarch/msg.py inbox --for principal --mark-read` when `wait.py` reports worker mail.
-- **Knowledge base.** Learning lives in `kb/`. Before an important plan or decision (a venture or format
+- **Knowledge base.** Learning lives in `kb/`. Never answer Kevin or decide from memory: run
+  `python autarch/kb.py search "<question>"` first (seconds). Before an important plan or decision (a venture or format
   choice, a strategy review, a think-time), launch a librarian worker to build a decision pack from the kb
-  for that question and decide from it, not from skimming recent reports (Kevin, Dec 10).
+  for that question and decide from it, not from skimming recent reports (Kevin, Dec 10-11).
   Name the playbook areas in every brief and require
   source and finding notes in research briefs. Launch every job that touches a venture with `--kb <areas>`
   for a librarian pack by default, and use `--kb-raw` only for tiny jobs. Choose what to research from the playbooks'
