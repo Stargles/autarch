@@ -1,7 +1,9 @@
-"""Read-only Autarch health probes, except for the local log checkpoint.
+"""Autarch health probes with a local log checkpoint and per-kind acknowledgements.
 
 With no usable checkpoint, scan the last 24 hours. --all always uses that
 window. --no-mark leaves the checkpoint untouched, even when problems are found.
+--ack KIND acknowledges timestamped warnings of that kind through now (or --until).
+New log events and live probes still report normally.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 from clock import fmt_local
 from process_guard import scan
+from state_io import atomic_write
 
 HERE = Path(__file__).resolve().parent
 STATE = HERE / "state"
@@ -32,6 +35,9 @@ MAX_SCAN = 4 * 1024 * 1024
 STAMP = re.compile(r"^\[?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))\]?\s+")
 EXCEPTION = re.compile(r"^((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:Error|Exception|Warning)|KeyboardInterrupt|SystemExit|Exception|BaseException|ExceptionGroup)(?::\s*(.*))?$")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+ACK_KINDS = ("watchdog-restart", "runner-traceback", "runner-crash", "restart-refused", "restart-rollback",
+             "stale-principal", "auth", "workflow-post", "discord-post", "runner-pausing",
+             "cap-hit", "orphan", "stuck", "leftover", "error")
 
 
 def stamped(line):
@@ -83,7 +89,7 @@ def watchdog_events(lines):
         # The preceding "starting it" line is only an attempt, not a restart.
         match = re.fullmatch(r"started runner pid (\d+)\s*", msg, re.I)
         if match:
-            yield 1, at, f"Watchdog restarted the runner (PID {match[1]})"
+            yield "watchdog-restart", 1, at, f"Watchdog restarted the runner (PID {match[1]})"
 
 
 def exception_summary(kind, message):
@@ -110,7 +116,7 @@ def stderr_events(lines):
                                                              "Exception Group Traceback (most recent call last):"))
         if header:
             if pending:
-                yield 0, at, f"Runner traceback — {summary or 'exception line unavailable'}"
+                yield "runner-traceback", 0, at, f"Runner traceback — {summary or 'exception line unavailable'}"
             at, pending, summary = explicit, True, None
             continue
         if body.startswith(("During handling of the above exception", "The above exception was the direct cause")):
@@ -122,16 +128,16 @@ def stderr_events(lines):
             match = re.fullmatch(r"((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*):(?:\s*(.*))?", body)
         if match:
             if summary:
-                yield 0, at, f"Runner traceback — {summary}"
+                yield "runner-traceback", 0, at, f"Runner traceback — {summary}"
             at, pending = explicit if explicit is not None else (at if pending else None), True
             summary = exception_summary(*match.groups())
         elif re.match(r"^(?:Fatal Python error:|Windows fatal exception:)", body):
             if pending:
-                yield 0, at, f"Runner traceback — {summary or 'exception line unavailable'}"
+                yield "runner-traceback", 0, at, f"Runner traceback — {summary or 'exception line unavailable'}"
             at, pending, summary = explicit, False, None
-            yield 0, at, "Runner crash — fatal interpreter error"
+            yield "runner-crash", 0, at, "Runner crash — fatal interpreter error"
     if pending:
-        yield 0, at, f"Runner traceback — {summary or 'exception line unavailable'}"
+        yield "runner-traceback", 0, at, f"Runner traceback — {summary or 'exception line unavailable'}"
 
 
 AUTH = re.compile(
@@ -146,27 +152,27 @@ def run_events(lines):
         at, msg = stamped(line)
         body = msg.lower()
         if re.search(r"\b(?:restart\s+refused|refused\s+(?:the\s+)?restart)\b", body):
-            yield 1, at, "Runner restart refused"
+            yield "restart-refused", 1, at, "Runner restart refused"
         if re.search(r"\b(?:restart|runner)\b.*\brolled back\b|\brolling\b.*\brunner\b.*\bback\b", body):
-            yield 1, at, "Runner restart rolled back"
+            yield "restart-rollback", 1, at, "Runner restart rolled back"
         stale = re.search(r"\bstale principal\b.*?\bpid[= ](\d+)\b", body)
         if "stale principal" in body and re.search(r"kill|terminat", body):
             action = ("force-killing its process tree" if "force-kill" in body else
                       "process tree terminated" if re.search(r"\b(?:killed|terminated)\b", body) else
                       "terminating its process tree")
             pid = f" (PID {stale[1]})" if stale else ""
-            yield 2, at, f"Stale principal{pid} — {action}"
+            yield "stale-principal", 2, at, f"Stale principal{pid} — {action}"
         pause = re.match(r"pausing\b(?:\s+(\d+)m\b)?", body)
         if AUTH.search(msg) and not (pause and at is not None and at == last_auth):
-            yield 2, at, "Authentication failure in run.log"
+            yield "auth", 2, at, "Authentication failure in run.log"
             last_auth = at
         if re.search(r"could not open (?:a )?#?workflows post", body):
-            yield 3, at, "Could not open a #workflows post"
+            yield "workflow-post", 3, at, "Could not open a #workflows post"
         if "discord post failed" in body:
-            yield 3, at, "Discord post failed"
+            yield "discord-post", 3, at, "Discord post failed"
         if pause:
             duration = f" for {pause[1]} minutes" if pause[1] else ""
-            yield 4, at, f"Runner pausing{duration}"
+            yield "runner-pausing", 4, at, f"Runner pausing{duration}"
 
 
 GUARD_EVENT = re.compile(r"(CAP-HIT|ORPHAN|STUCK|LEFTOVER|ERROR) (.*)")
@@ -182,18 +188,18 @@ def guard_events(lines):
             continue
         kind, text = match[1], match[2][:220]
         if kind == "STUCK":
-            yield 0, at, f"Processes survived the end of a guarded job: {text}"
+            yield "stuck", 0, at, f"Processes survived the end of a guarded job: {text}"
         elif kind == "ORPHAN":
-            yield 1, at, f"Orphaned processes found and killed after a guarded job: {text}"
+            yield "orphan", 1, at, f"Orphaned processes found and killed after a guarded job: {text}"
         elif kind == "CAP-HIT":
-            yield 2, at, f"Memory cap hit: {text}"
+            yield "cap-hit", 2, at, f"Memory cap hit: {text}"
         elif kind == "ERROR":
-            yield 2, at, f"Memory guard error: {text}"
+            yield "error", 2, at, f"Memory guard error: {text}"
         else:
-            yield 4, at, f"Background processes ended with their job: {text}"
+            yield "leftover", 4, at, f"Background processes ended with their job: {text}"
 
 
-def log_events(state, marker, now, all_logs, add):
+def log_events(state, marker, now, all_logs, add, acks):
     offsets = {}
     for name, parse in zip(LOGS, (watchdog_events, stderr_events, run_events, guard_events)):
         saved = None if all_logs else marker.get("logs", {}).get(name)
@@ -210,8 +216,10 @@ def log_events(state, marker, now, all_logs, add):
         if limited:
             add(2, f"{name} scan limited to its last 4 MiB")
         cutoff = now - DAY if all_logs else marker.get("last_check", now - DAY)
-        for priority, at, message in parse(lines):
+        for kind, priority, at, message in parse(lines):
             if not resumed and (at if at is not None else mtime) < cutoff:
+                continue
+            if at is not None and kind in acks and at <= acks[kind]:
                 continue
             if at is not None:
                 message += f" at {fmt_local(at, date=True)}"
@@ -411,6 +419,17 @@ def save_marker(state, now, offsets):
         temp.unlink(missing_ok=True)
 
 
+def load_acks(state, now):
+    try:
+        acks = json.loads((state / "health-acks.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if (not isinstance(acks, dict) or any(k not in ACK_KINDS or type(at) not in (int, float)
+                                          or not 0 < at <= now for k, at in acks.items())):
+        raise ValueError("invalid health acknowledgements")
+    return acks
+
+
 def state_size_note(path, limit=15 * 1024):
     try:
         size = Path(path).stat().st_size
@@ -528,15 +547,46 @@ def main(argv=None, state=STATE):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--all", action="store_true", help="scan the last 24 hours instead of using the checkpoint")
     ap.add_argument("--no-mark", action="store_true", help="leave the checkpoint unchanged")
+    ap.add_argument("--ack", type=str.lower, choices=ACK_KINDS, metavar="KIND",
+                    help="acknowledge timestamped warnings of this kind: " + ", ".join(ACK_KINDS))
+    ap.add_argument("--until", metavar="ISO-TIME", help="acknowledge through this time with Z or a UTC offset (default: now)")
     args = ap.parse_args(argv)
+    if args.until is not None and args.ack is None:
+        ap.error("--until requires --ack")
     now = time.time()
+    if args.ack:
+        try:
+            cutoff = now
+            if args.until is not None:
+                until = datetime.fromisoformat(args.until)
+                if until.tzinfo is None:
+                    raise ValueError
+                cutoff = until.timestamp()
+                if not 0 < cutoff <= now:
+                    raise ValueError
+        except (OSError, OverflowError, ValueError):
+            ap.error("--until must be a past or current ISO timestamp with Z or a UTC offset")
+        try:
+            acks = load_acks(state, now)
+            acks[args.ack] = max(cutoff, acks.get(args.ack, 0))
+            atomic_write(state / "health-acks.json", json.dumps(acks) + "\n", state / "tmp")
+        except (OSError, ValueError):
+            ap.exit(1, "Could not update health acknowledgements\n")
+        stamp = datetime.fromtimestamp(acks[args.ack], timezone.utc).isoformat()
+        print(f"Acknowledged {args.ack} through {stamp}.")
+        return 0
     problems, notes = [], []
 
     def add(priority, message):
         problems.append((priority, message))
 
     marker = {} if args.all else load_marker(state, add)
-    offsets = log_events(state, marker, now, args.all, add)
+    try:
+        acks = load_acks(state, now)
+    except (OSError, ValueError):
+        add(3, "Could not read health acknowledgements; reporting all matching log events")
+        acks = {}
+    offsets = log_events(state, marker, now, args.all, add, acks)
     autarch_processes(add, notes)
     threads = None
     try:

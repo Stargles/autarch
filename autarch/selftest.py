@@ -385,6 +385,9 @@ def check_reminders(tmp: Path) -> None:
         "+2h": "2026-12-07T01:10Z",
         "+1d": "2026-12-07T23:10Z",
         "Dec 7 2:00 PM": "2026-12-07T19:00Z",
+        "Jan 6 2:00 PM": "2027-01-06T19:00Z",
+        "Dec 6 2:00 PM": "2027-12-06T19:00Z",
+        "Feb 29 2:00 PM": "2028-02-29T19:00Z",
         "2:00 PM": "2026-12-07T19:00Z",
         "tomorrow 9:30 AM": "2026-12-07T14:30Z",
     }
@@ -392,7 +395,9 @@ def check_reminders(tmp: Path) -> None:
         assert remind.parse_when(value, at) == stamp(expected), value
     assert remind.parse_when("1:30 AM", stamp("2026-11-01T05:35Z")) == stamp("2026-11-01T06:30Z")
     assert remind.parse_when("2:30 AM", stamp("2026-03-08T06:30Z")) == stamp("2026-03-09T06:30Z")
-    for value, relative_to in (("+0m", at), ("Dec 6 2:00 PM", at), ("2026-12-01T00:00Z", at),
+    assert remind.parse_when("Nov 1 1:30 AM", stamp("2026-11-01T05:35Z")) == stamp("2026-11-01T06:30Z")
+    assert remind.parse_when("Mar 8 2:30 AM", stamp("2026-03-08T06:30Z")) == stamp("2027-03-08T07:30Z")
+    for value, relative_to in (("+0m", at), ("Feb 30 2:00 PM", at), ("2026-12-01T00:00Z", at),
                                ("tomorrow 2:30 AM", stamp("2026-03-07T18:00Z"))):
         try:
             remind.parse_when(value, relative_to)
@@ -422,6 +427,9 @@ def check_reminders(tmp: Path) -> None:
     with patch.object(remind, "utc_now", return_value=at):
         later = cli("add", "+2h", "later").split()[1]
         added = cli("add", "+2m", "first")
+        next_year = cli("add", "Jan 6 2:00 PM", "next year").split()[1]
+    assert next(row["due_at"] for row in remind.read(state) if row["id"] == next_year) == "2027-01-06T19:00:00Z"
+    cli("cancel", next_year)
     first = added.split()[1]
     assert "Dec 6, 6:12 PM EST" in added
     listing = cli("list")
@@ -2014,6 +2022,7 @@ def check_memguard(tmp: Path) -> None:
         perform.assert_not_called()
         row = json.loads((state / "results" / f"{'f' * 32}.json").read_text(encoding="utf-8"))
         assert "REFUSED (memory guard)" in row["report"] and not row["memory_cap_hit"], row
+        assert "use without --no-wait to queue" in row["report"], row
 
     # 5b. The Dec 8 failure: the agent exits by itself (budget hit) and leaves a background process behind. The
     #     worker's end must end it too, and the report must say so.
@@ -2150,7 +2159,7 @@ def check_memguard(tmp: Path) -> None:
              "[2026-12-09T01:00:01Z] CAP-HIT worker x: the job reached its 2048 MB memory cap",
              "[2026-12-09T01:00:02Z] ORPHAN worker x: killed 1 orphan process(es) outside the job: ffmpeg.exe",
              "[2026-12-09T01:00:03Z] STUCK worker x: 1 process(es) still in the job after termination: 9"]
-    got = [(p, m.split(":")[0]) for p, _, m in health.guard_events(lines)]
+    got = [(p, m.split(":")[0]) for _, p, _, m in health.guard_events(lines)]
     assert got == [(2, "Memory cap hit"), (1, "Orphaned processes found and killed after a guarded job"),
                    (0, "Processes survived the end of a guarded job")], got
     assert "guard.log" in health.LOGS
@@ -2179,6 +2188,45 @@ def check_memguard(tmp: Path) -> None:
                                 assert fn.name in kills[name], f"memguard.{fn.name} calls {name}"
                                 found.add(name)
     assert found == set(kills), found
+
+
+def check_health_acks(tmp: Path) -> None:
+    import health
+
+    state = tmp / "health-acks"
+    state.mkdir()
+    log = state / "guard.log"
+    log.write_text("[2026-12-10T20:00:00Z] ORPHAN past orphan\n"
+                   "[2026-12-10T20:00:00Z] CAP-HIT unrelated cap\n"
+                   "[2026-12-10T20:00:01Z] ORPHAN later orphan\n", encoding="utf-8")
+    now = datetime.fromisoformat("2026-12-10T21:00:00Z").timestamp()
+    with patch.object(health.time, "time", return_value=now), redirect_stdout(io.StringIO()) as out:
+        assert health.main(["--ack", "ORPHAN", "--until", "2026-12-10T15:00:00-05:00"], state=state) == 0
+        assert health.main(["--ack", "cap-hit"], state=state) == 0
+        assert "Acknowledged orphan through 2026-12-10T20:00:00+00:00" in out.getvalue()
+    assert not (state / "health.json").exists(), "acknowledgement advanced the ordinary log checkpoint"
+    acks = health.load_acks(state, now)
+    assert acks == {"orphan": now - 3600, "cap-hit": now}
+
+    # Check both initial/incremental scans and --all. Older acknowledged lines
+    # cannot mask a new occurrence, a different kind, or an undated warning.
+    events = []
+
+    def add(priority, message):
+        events.append(message)
+
+    (state / "runner.err.log").write_text("RuntimeError: undated failure\n", encoding="utf-8")
+    os.utime(state / "runner.err.log", (now, now))
+    offsets = health.log_events(state, {}, now, True, add, {"orphan": acks["orphan"], "runner-traceback": now})
+    assert len(events) == 3 and not any("past orphan" in e for e in events), events
+    assert any("unrelated cap" in e for e in events) and any("later orphan" in e for e in events), events
+    assert any("undated stderr" in e for e in events), events
+    events.clear()
+    with log.open("a", encoding="utf-8") as f:
+        f.write("[2026-12-10T21:00:00Z] CAP-HIT last acknowledged cap\n"
+                "[2026-12-10T21:00:01Z] CAP-HIT new cap\n")
+    health.log_events(state, {"logs": offsets, "last_check": now}, now + 1, False, add, acks)
+    assert len(events) == 1 and "new cap" in events[0], events
 
 
 def check_nested_memguard(tmp: Path) -> None:
@@ -2396,6 +2444,7 @@ def check_scheduler(tmp: Path) -> None:
 
 def check_browser_slots(tmp: Path) -> None:
     import memguard as mg
+    import scheduler
     import worker
 
     state = tmp / "browser-slots"
@@ -2408,11 +2457,13 @@ def check_browser_slots(tmp: Path) -> None:
         runs.append(run)
         return run, argparse.Namespace(title=name, brief=brief, **flags)
 
+    cfg = dict(mg.DEFAULTS, owner_away_since=None, owner_away_estimated=False)
     with (patch.object(worker, "STATE", state), patch.object(worker, "WORKERS", workers),
           patch.object(worker, "WRAPUP", state / "wrapup"), patch.object(worker, "ROOT", tmp),
           patch.object(mg, "HEAVY_LOCK", state / "heavy.lock"), patch.object(mg, "LOG", state / "guard.log"),
-          patch.object(mg, "available_mb", return_value=16000)):
+          patch.object(mg, "settings", return_value=cfg), patch.object(mg, "available_mb", return_value=16000)):
         assert mg.settings()["max_browser"] == 1
+        assert cfg["browser_job_memory_mb"] == 6000 and cfg["browser_admit_mb"] == 2500
         # The title and brief's ordinary words do not count. The exact comment and CLI flag do.
         first, a = request("First", "Open the site.\n<!-- browser -->")
         with (patch.object(worker, "launch_and_wait", return_value=0) as launch,
@@ -2425,13 +2476,27 @@ def check_browser_slots(tmp: Path) -> None:
         high, c = request("Priority", "<!-- browser -->", priority="high")
         normal, d = request("Autarch browser", "Discuss browser choices and Playwright.")
         try:
-            assert first.guard(a, a.brief) is None and first.browser_lock is not None and first.lock is None
+            headroom = cfg["browser_admit_mb"]
+            needed = cfg["min_free_mb"] + headroom
+            held = 800
+            with patch.object(mg, "reserved_mb", return_value=held):
+                with patch.object(mg, "available_mb", return_value=needed + held - 1):
+                    assert "2500 MB browser headroom" in first.guard(a, a.brief) and first.job is None
+                    assert not mg.BrowserLock.holder(state, 1)
+                with patch.object(mg, "available_mb", return_value=needed + held):
+                    assert first.guard(a, a.brief) is None
+            assert first.browser_lock is not None and first.lock is None
+            assert first.job.cap_mb == 6000 and scheduler.read(state)["starts"][-1][1] == headroom
+            assert mg.plan_cap(True, needed, cfg, browser=True) == 6000
+            custom = dict(cfg, browser_admit_mb=1800, browser_job_memory_mb=5400)
+            assert mg.plan_cap(False, cfg["min_free_mb"] + 1800, custom, browser=True) == 5400
             waiting = "waiting for the browser (in use by First)"
             assert second.guard(b, b.brief) == waiting and second.job is None
             assert high.guard(c, c.brief) == waiting and high.job is None
             row = json.loads(second.registry.read_text(encoding="utf-8"))
             assert row["status"] == "queued" and row["browser"] is True and row["reason"] == waiting
             assert normal.guard(d, d.brief) is None and normal.browser_lock is None
+            assert normal.job.cap_mb == cfg["light_job_memory_mb"]
 
             for flag in ("--queue", "--usage"):
                 with (patch.object(worker, "codex_live_usage"), patch.object(worker, "gemini_usage"),
@@ -2447,11 +2512,20 @@ def check_browser_slots(tmp: Path) -> None:
             assert high.guard(c, c.brief) is None
             assert second.guard(b, b.brief) == "waiting for the browser (in use by Priority)"
             high.cleanup()
-            assert second.guard(b, b.brief) is None
+            ledger = scheduler.read(state)
+            ledger["starts"] = [(time.time(), headroom)] * 2
+            scheduler.save(state, ledger)
+            with patch.object(mg, "available_mb", return_value=needed + 2 * headroom - 1):
+                assert "held for recent starts" in second.guard(b, b.brief)
+            ledger["starts"] = [(at - scheduler.BURST_SECONDS, mb) for at, mb in ledger["starts"]]
+            scheduler.save(state, ledger)
+            with patch.object(mg, "available_mb", return_value=needed):
+                assert second.guard(b, b.brief) is None
+            assert second.job.cap_mb == 6000
             second.end_guard()
 
             # Refusal after locking (e.g. a changed memory reading) must roll back the browser grant.
-            retry, e = request("Retry", browser=True)
+            retry, e = request("Retry", browser=True, cap_mb=4200)
             with patch.object(mg, "admit", side_effect=mg.Refused("memory changed")):
                 assert retry.guard(e, e.brief) == "memory changed"
             assert mg.browser_slots_status(state) == "Browser slots: 0/1 in use"
@@ -2467,6 +2541,7 @@ def check_browser_slots(tmp: Path) -> None:
             assert b"crashed worker" in (state / "browser.lock").read_bytes()
             assert mg.browser_slots_status(state) == "Browser slots: 0/1 in use"
             assert retry.guard(e, e.brief) is None
+            assert retry.job.cap_mb == 4200 and scheduler.read(state)["starts"][-1][1] == headroom
         finally:
             for run in runs:
                 run.cleanup()
@@ -2887,6 +2962,8 @@ def check_librarian(tmp: Path) -> None:
     first = store.create("finding", dict(fields, claim="Start voice immediately"), "").name.split("-")[0]
     global_id = store.create("finding", dict(fields, claim="Keep a global rule", areas=["writing"], venture="all"),
                              "").name.split("-")[0]
+    omitted = [store.create("finding", dict(fields, claim=f"Critical detail {i}"), "").name.split("-")[0]
+               for i in range(12)]
     brief = "Write a five-line plan.\nDo not create production files."
     not_relevant = f"Critical findings checked and not relevant: {global_id} (No customer-facing copy)\n"
     pack = f"Areas: youtube-shorts\n\n## Rules that apply to this job\n- Show a number [{first}]\n\n{not_relevant}"
@@ -2935,6 +3012,7 @@ def check_librarian(tmp: Path) -> None:
             assert "Critical findings checked and not relevant:" in stage[3]
             assert not main[2] and main[0].effort == "high"
             assert "WHAT AUTARCH ALREADY KNOWS (follow it)" in main[3] and pack.strip() in main[3], run.librarian_note
+            assert all(f"[{ident}] (open) — Critical detail {i}" in main[3] for i, ident in enumerate(omitted))
             assert "The librarian already gathered" in main[3] and "kb.py context" not in main[3]
             assert run.librarian_job is None
             finish.assert_called_with(stage_job.return_value, workers=worker.WORKERS)
@@ -2959,12 +3037,14 @@ def check_librarian(tmp: Path) -> None:
 
     for missing in (pack.removesuffix(not_relevant), pack.replace(global_id, global_id + "9")):
         path.write_text(missing, encoding="utf-8")
-        try:
-            store.read_pack(path, ["youtube-shorts"])
-        except ValueError as exc:
-            assert str(exc) == f"pack omits critical findings: {global_id}", exc
-        else:
-            raise AssertionError("a librarian pack omitted a critical finding but passed")
+        repaired, size = store.read_pack(path, ["youtube-shorts"])
+        assert f"[{global_id}] (open) — Keep a global rule" in repaired
+        assert all(f"[{ident}]" in repaired for ident in omitted)
+        assert size == path.stat().st_size and path.read_text(encoding="utf-8") == missing
+    full = pack + "x" * (kb.PACK_LIMIT_BYTES - len(pack.encode("utf-8")))
+    path.write_text(full, encoding="utf-8", newline="\n")
+    repaired, size = store.read_pack(path, ["youtube-shorts"])
+    assert size == kb.PACK_LIMIT_BYTES and len(repaired.encode("utf-8")) > size
     for bad in (pack.replace(f"[{first}]", "[F9999]"),
                 "## No citations", pack + "á" * kb.PACK_LIMIT_BYTES):
         path.write_text(bad, encoding="utf-8")
@@ -3435,6 +3515,7 @@ def main() -> int:
             check_handoff_reminders(tmp)
             check_worker_stop(tmp)
             check_memguard(tmp)
+            check_health_acks(tmp)
             check_nested_memguard(tmp)
             with redirect_stdout(io.StringIO()):
                 check_scheduler(tmp)

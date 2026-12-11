@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+from calendar import isleap
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,7 +58,16 @@ def parse_when(value: str, at: datetime | None = None) -> datetime:
             wall += timedelta(days=1)
         elif date:
             month, day = date.lower().split()
-            wall = wall.replace(month=MONTHS.index(month) + 1, day=int(day))
+            # Validate the date in a leap year, then find the first real Eastern
+            # instant on that month and day (skipping non-leap years and DST gaps).
+            wall = wall.replace(year=2000, month=MONTHS.index(month) + 1, day=int(day))
+            for year in range(local.year, datetime.max.year + 1):
+                if (wall.month, wall.day) == (2, 29) and not isleap(year):
+                    continue
+                for target in eastern_instants(wall.replace(year=year)):
+                    if target > at:
+                        return target
+            raise ValueError("reminder time must be in the future")
         # On a fall-back day, the second occurrence can still be in the future.
         # Time-only requests skip a spring-forward gap. Explicit dates do not.
         for _ in range(1 if date else 3):
@@ -166,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-dir", type=Path, default=STATE, help="use an alternate state directory")
     commands = parser.add_subparsers(dest="command", required=True)
     add = commands.add_parser("add")
-    add.add_argument("when")
+    add.add_argument("when", help='UTC, a relative offset, or Eastern time like "Jan 6 2:00 PM" (next occurrence)')
     add.add_argument("text")
     add.add_argument("--every", metavar="INTERVAL", help="repeat every Nd or Nh, daily, or weekly")
     commands.add_parser("list")

@@ -52,7 +52,8 @@ HEAVY_JOB_PREFIX = "AutarchHeavy-"
 REFUSED_EXIT = 75
 MB = 1024 * 1024
 DEFAULTS = {"min_free_mb": 2048, "min_free_mb_away": 1024, "owner_idle_minutes": 10,
-            "light_job_memory_mb": 2048, "worker_job_memory_mb": 5120, "heavy_min_mb": 2048,
+            "light_job_memory_mb": 2048, "worker_job_memory_mb": 5120, "browser_job_memory_mb": 6000,
+            "browser_admit_mb": 2500, "heavy_min_mb": 2048,
             "light_admit_mb": 512, "heavy_reserve_max_mb": 1536, "max_heavy": 2, "max_browser": 1}
 # A brief line `memguard: light` / `memguard: heavy` (optionally inside <!-- -->) overrides the keyword guess.
 MARKER = re.compile(r"^\s*(?:<!--\s*)?memguard:\s*(light|heavy)\b", re.I | re.M)
@@ -429,29 +430,33 @@ def looks_heavy(*texts: str) -> bool:
 
 # ---------------------------------------------------------------------------------------------------- admission
 
-def plan_cap(heavy: bool, avail_mb: int, cfg: dict, cap_mb: int | None = None, reserved_mb: int = 0) -> int:
-    """The job's memory cap in MB, or Refused. Light: the cap as asked. Heavy: lowered to fit, never below
-    heavy_min_mb. Either way available memory, less what running heavy jobs may still grow into (reserved_mb),
-    minus the required headroom must stay >= the effective floor."""
+def plan_cap(heavy: bool, avail_mb: int, cfg: dict, cap_mb: int | None = None, reserved_mb: int = 0,
+             *, browser: bool = False) -> int:
+    """Browser: require startup headroom independent of the cap. Other heavy jobs can shrink to
+    fit, and other light jobs only need startup headroom. All keep the owner floor and running
+    heavy headroom free."""
     floor = cfg["min_free_mb"]
     if recovery := _owner_recovery(cfg, avail_mb):
         log("OWNER-HOLD", f"{avail_mb} MB schedulable; {recovery}")
         raise Refused(f"only {avail_mb} MB of memory is available; {recovery}")
     free = avail_mb - reserved_mb
     held = f" ({reserved_mb} MB more is held for running heavy jobs)" if reserved_mb else ""
-    if heavy:
+    if heavy and not browser:
         cap = min(cap_mb or cfg["worker_job_memory_mb"], free - floor)
         if cap < cfg["heavy_min_mb"]:
             raise Refused(f"only {avail_mb} MB of memory is available{held}; a heavy job needs at least "
                           f"{cfg['heavy_min_mb'] + floor} MB ({cfg['heavy_min_mb']} MB cap + {floor} MB kept free "
                           "for Kevin). Wait for memory to free up.")
         return cap
-    # Light: the cap is a kill ceiling, not a reservation (a Codex worker really uses ~300 MB; Kevin, Dec 10).
-    cap = cap_mb or cfg["light_job_memory_mb"]
-    need = min(cap, cfg.get("light_admit_mb", cap))
+    cap = cap_mb or cfg["browser_job_memory_mb" if browser else "light_job_memory_mb"]
+    if heavy and cap < cfg["heavy_min_mb"]:
+        raise Refused(f"requested heavy cap is below guard.heavy_min_mb ({cfg['heavy_min_mb']} MB)")
+    # The cap is a kill ceiling, not a reservation.
+    need = cfg["browser_admit_mb"] if browser else min(cap, cfg.get("light_admit_mb", cap))
+    budget = "browser headroom" if browser else "headroom"
     if free - need < floor:
         raise Refused(f"only {avail_mb} MB of memory is available{held}; this job needs {need + floor} MB "
-                      f"({need} MB headroom + {floor} MB kept free for Kevin). Wait for memory to free up.")
+                      f"({need} MB {budget} + {floor} MB kept free for Kevin). Wait for memory to free up.")
     return cap
 
 
@@ -798,7 +803,8 @@ class Job:
             CloseHandle(self.handle)   # kill-on-close: anything still in the job ends here at the latest
 
 
-def admit(label: str, *, heavy: bool, cap_mb: int | None = None, avail: int | None = None) -> tuple[Job, HeavyLock | None]:
+def admit(label: str, *, heavy: bool, cap_mb: int | None = None, avail: int | None = None,
+          browser: bool = False) -> tuple[Job, HeavyLock | None]:
     """Admission, then a fresh job. Take a heavy slot before budgeting for the other holders.
     Raises Refused with the reason; every admission and refusal is logged."""
     cfg = settings()
@@ -813,7 +819,7 @@ def admit(label: str, *, heavy: bool, cap_mb: int | None = None, avail: int | No
         if lock:
             holders.pop(lock.slot, None)   # do not reserve headroom for the job being planned
         held = reserved_mb(cfg, holders)
-        cap = plan_cap(heavy, avail, cfg, cap_mb, held)
+        cap = plan_cap(heavy, avail, cfg, cap_mb, held, browser=browser)
         job = Job(cap, label, owns_heavy_slot=lock is not None)
     except Refused as e:
         if lock:

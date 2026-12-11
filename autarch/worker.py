@@ -43,6 +43,8 @@ Workers queue until there is memory above guard.min_free_mb and headroom for the
 A heavy worker's `memguard.py run --heavy` steps share its slot and cap. Cap hits go into the report and guard.log.
 Browser work queues for guard.max_browser slots (keep this at 1 for the shared Edge profile).
 Pass --browser or include <!-- browser --> in the brief; browser-related words do not count.
+Browser jobs need guard.browser_admit_mb of headroom above the floor and reservations.
+Their cap defaults to guard.browser_job_memory_mb unless --cap-mb overrides it.
 Long tasks: run it with the Bash tool's run_in_background and a description starting
 "Codex worker:", "Free worker:", "Gemini worker:" or "Claude API worker:".
 """
@@ -751,7 +753,8 @@ class WorkerRun:
                 heavy = pool != "muse" and (bool(getattr(a, "heavy", False)) or memguard.looks_heavy(a.title, brief))
                 browser = pool != "muse" and bool(getattr(a, "browser", False) or BROWSER_MARKER.search(brief))
                 cfg = memguard.settings()
-                if heavy and (getattr(a, "cap_mb", None) or cfg["worker_job_memory_mb"]) < cfg["heavy_min_mb"]:
+                default_cap = cfg["browser_job_memory_mb" if browser else "worker_job_memory_mb"]
+                if heavy and (getattr(a, "cap_mb", None) or default_cap) < cfg["heavy_min_mb"]:
                     raise memguard.Refused(f"requested heavy cap is below guard.heavy_min_mb ({cfg['heavy_min_mb']} MB)")
                 if self.record["born"] is None:
                     self.record["born"] = memguard.created_at(self.record["pid"])
@@ -787,7 +790,7 @@ class WorkerRun:
         announced = False
         while why := self.guard(a, a.brief):
             if getattr(a, "no_wait", False):
-                return why
+                return f"{why} (use without --no-wait to queue)"
             if not announced:
                 announced = True
                 print(f"Queued: {why}")
@@ -974,6 +977,7 @@ Read every result. This includes every critical finding in the job's areas and g
 findings in platform-rules, writing or worker-ops with venture all. Cite relevant findings as
 [F####] in the pack and list any out-of-scope results on the final line described below.
 Keep any other critical finding that bears on the brief. Flag refuted or superseded claims as such.
+Autarch adds any omitted critical findings as one-line summaries when it loads the pack.
 
 Write one UTF-8 Markdown pack under 10 KB. Make its first line `Areas: area-one, area-two` with
 the real area slugs you used (include the hints). Then use these headings:
@@ -1459,7 +1463,7 @@ def main() -> int:
     ap.add_argument("--usage", action="store_true")
     ap.add_argument("--queue", action="store_true", help="list waiting workers, slots and memory pressure")
     ap.add_argument("--priority", choices=scheduler.PRIORITIES, default="normal")
-    ap.add_argument("--no-wait", action="store_true", help="return exit 4 if admission is unavailable")
+    ap.add_argument("--no-wait", action="store_true", help="return exit 4 instead of queueing if admission is unavailable")
     ap.add_argument("--stop", metavar="TARGET", help="stop or clean up one worker by run ID, PID or exact title")
     ap.add_argument("--wrap-up", metavar="TARGET", help="ask a worker (run ID, PID, title) or `all` to stop at its "
                                                         "next clean point and hand off; `clear` removes the flags")

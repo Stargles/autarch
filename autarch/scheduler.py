@@ -116,7 +116,8 @@ def reason(row, queued, available, cfg, now, *, browser_holders=None):
                 return f"waiting for a heavy slot ({len(holders)}/{slots} in use)"
             continue
         try:
-            memguard.plan_cap(w["heavy"], available, cfg, w.get("cap_mb"), held)
+            memguard.plan_cap(w["heavy"], available, cfg, w.get("cap_mb"), held,
+                              browser=w.get("browser", False))
         except memguard.Refused as exc:
             if w["registry"] == row["registry"]:
                 return f"waiting for memory: {exc}"
@@ -144,17 +145,21 @@ def admit_locked(state, row, queued):
         if burst and why.startswith("waiting for memory"):
             why += f" ({measured} MB measured, {burst} MB held for recent starts.)"
         raise memguard.Refused(why)
-    browser_lock = memguard.BrowserLock(state, browser_slots) if row.get("browser") else None
+    browser = row.get("browser", False)
+    browser_lock = memguard.BrowserLock(state, browser_slots) if browser else None
     try:
         if browser_lock:
             pid = os.getpid()
             browser_lock.acquire({"pid": pid, "born": memguard.created_at(pid), "title": row["title"][:200]})
         # Persist before allocating a Job Object. A crash can cost at most one burst window.
+        cap = row.get("cap_mb")
         headroom = cfg["light_admit_mb"]
-        ledger["starts"] = recent + [(now, min(row.get("cap_mb") or headroom, headroom))]
+        startup = cfg["browser_admit_mb"] if browser else min(cap or headroom, headroom)
+        ledger["starts"] = recent + [(now, startup)]
         save(state, ledger)
         try:
-            job, heavy_lock = memguard.admit(row["title"], heavy=row["heavy"], cap_mb=row.get("cap_mb"), avail=available)
+            job, heavy_lock = memguard.admit(row["title"], heavy=row["heavy"], cap_mb=cap,
+                                            avail=available, browser=browser)
         except BaseException:
             ledger["starts"] = recent
             save(state, ledger)

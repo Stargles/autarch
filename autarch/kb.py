@@ -466,7 +466,7 @@ class KB:
                                   (note.scalar("venture") == "all" and bool(tagged & GLOBAL_AREAS)))
 
     def read_pack(self, path, hints):
-        """Check the librarian's output against the current KB before handing it to a maker."""
+        """Validate the saved pack and supplement it in memory without counting against its file limit."""
         if not path.is_file() or path.is_symlink():
             raise ValueError("no pack file was written")
         with path.open("rb") as handle:
@@ -474,7 +474,8 @@ class KB:
         if len(data) > PACK_LIMIT_BYTES:
             raise ValueError("pack exceeds 14 KB")
         text = data.decode("utf-8-sig")
-        cited = {ident for _, line in markdown_lines(text) for group in FINDING_CITATION.findall(line)
+        lines = [line for _, line in markdown_lines(text)]
+        cited = {ident for line in lines for group in FINDING_CITATION.findall(line)
                  for ident in csv_items(group)}
         if not cited:
             raise ValueError("pack contains no finding citations")
@@ -484,16 +485,16 @@ class KB:
         areas = set(csv_items(area_line[1])) | set(hints)
         if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", area) for area in areas):
             raise ValueError("pack contains invalid area slugs")
-        mentioned = set(REF.findall(text))
-        known, missing = set(), set()
+        mentioned = {ident for line in lines for ident in REF.findall(line)}
+        known, missing = set(), []
         for note in self.notes("finding"):
             known.add(note.id)
             if self.pack_critical(note, areas) and note.id not in mentioned:
-                missing.add(note.id)
+                missing.append(f"- [{note.id}] ({note.scalar('status')}) — {one_line(note.title, 220)}")
         if cited - known:
             raise ValueError("pack cites unknown findings")
         if missing:
-            raise ValueError("pack omits critical findings: " + ", ".join(sorted(missing)[:8]))
+            text = text.rstrip() + "\n\n## Critical findings added from the KB\n\n" + "\n".join(missing) + "\n"
         return text, len(data)
 
     def context(self, areas, task="", budget_kb=40):
