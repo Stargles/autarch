@@ -2953,6 +2953,15 @@ def check_kb(tmp: Path) -> None:
     assert len(brief.encode("utf-8")) <= 1024, "KB exceeded the context budget"
     assert not store.lint().warnings
 
+    style = store.kb / "styles" / "catalog-study.md"
+    style.parent.mkdir()
+    style.write_text("# Catalog study\n\n**Use for** accordion navigation.\n", encoding="utf-8")
+    assert store.search("accordion", kind="style")[0]["path"] == store.path(style)
+    assert store.path(style) not in store.context(["youtube-shorts"])
+    brief = store.context(["youtube-shorts"], "Improve accordion navigation", 1)
+    assert "## Technique notes to open" in brief and store.path(style) in brief and "accordion" in brief
+    assert len(brief.encode("utf-8")) <= 1024
+
     clip = store.create("source", dict(source_fields, url="https://youtu.be/Abc_012-xyz?t=10"), "")
     watch = store.create("source", dict(source_fields, url="https://m.youtube.com/watch?v=Abc_012-xyz"), "")
     store.create("source", dict(source_fields, url="https://youtube.com/watch?v=Abc_012-xyZ"), "")
@@ -3515,7 +3524,9 @@ def check_librarian(tmp: Path) -> None:
         "[shot timeline](ventures/ai-youtube/refs/example/timeline.md#opening). "
         "Compare how quickly the first motion makes the premise legible.\n"
         "- [Previous cut and critique](ventures/ai-youtube/example/CRITIC.md#first-shot). "
-        "Compare whether the new opening fixes the held frame."
+        "Compare whether the new opening fixes the held frame.\n"
+        "- **Try this** [another clip](https://example.invalid/other), 0:01. "
+        "Cut on the moving object so the held frame does not interrupt the action."
     )
     rules = f"## Rules that apply to this job\n- Show a number [{first}]\n\n{not_relevant}"
     legacy_pack = f"Areas: youtube-shorts\n\n{rules}"
@@ -3595,7 +3606,10 @@ def check_librarian(tmp: Path) -> None:
             assert worker.LIBRARIAN_MAKER_INSTRUCTION in stage[3]
             assert all(detail in stage[3] for detail in ("evidence IDs to the exact source notes",
                        "exact video", "prior attempt with its", "what to compare against",
-                       "best available substitute", "Optional background only"))
+                       "best available substitute", "Optional background only", "every making or critic job",
+                       "latest critique or post-mortem", "same lane", '--type style', "across ventures and models",
+                       "one to three compact **Try this** bullets", "exact artifact and where to look",
+                       "why trying it could address the weakness"))
             assert not main[2] and main[0].effort == "high"
             assert "WHAT AUTARCH ALREADY KNOWS (follow it)" in main[3] and pack.strip() in main[3], run.librarian_note
             assert all(f"[{ident}] (open) — Critical detail {i}" in main[3] for i, ident in enumerate(omitted))

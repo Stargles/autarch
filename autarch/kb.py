@@ -534,10 +534,12 @@ class KB:
             n.scalar("venture") == "all" or (wanted | GLOBAL_AREAS).intersection(n.items("areas")))]
         open_notes = [n for n in findings if not n.critical and n.scalar("status") == "open"
                       and wanted.intersection(n.items("areas"))]
+        style_query = " ".join(term for term in words(task) if term not in STOPWORDS)
         with self.db() as db:
             self.sync(db)
             scores = ({row["path"]: row["score"] for row in self.matches(db, task, kind="finding")}
                       if words(task) else {})
+            style_matches = self.matches(db, style_query, kind="style") if style_query else []
             legacy = self.matches(db, task, areas=areas, kind="legacy", limit=20, legacy_context=True)
             legacy_default = self.matches(db, areas=areas, kind="legacy", limit=10, legacy_context=True)
         def rank(n):
@@ -565,6 +567,7 @@ class KB:
                 name = re.sub(r"\.md$", "", name.replace("\\", "/").rsplit("/", 1)[-1], flags=re.I)
                 if re.fullmatch(r"[\w.-]+", name) and name not in {".", ".."}:
                     styles[name.casefold()] = name
+        named_styles = set(styles)
         if styles:
             for note in self.notes("style"):
                 if note.path.stem.casefold() in styles:
@@ -575,6 +578,10 @@ class KB:
         for note in sorted(open_notes, key=rank):
             if output.add("Open findings", self.finding_text(note, output.remaining())):
                 shown.append(note)
+        other_styles = [row for row in style_matches if Path(row["path"]).stem.casefold() not in named_styles]
+        for row in other_styles[:3]:
+            output.add("Technique notes to open",
+                       f"- {row['location']} — {one_line(row['title'])}\n  {one_line(row['excerpt'])}")
         source_rank = {}
         for n in shown:
             for sid in n.items("evidence") + n.items("tested_by"):
@@ -989,7 +996,7 @@ def parser():
     related.add_argument("--limit", type=positive, default=12)
     ctx = commands.add_parser("context", help="print what a worker needs before starting")
     ctx.add_argument("--area", action="append", required=True, help="repeat for multiple areas")
-    ctx.add_argument("--task", default="", help="words used to rank findings")
+    ctx.add_argument("--task", default="", help="words used to rank findings and find technique notes")
     ctx.add_argument("--budget-kb", type=positive, default=40, help="maximum UTF-8 KiB (default 40)")
     critical = commands.add_parser("critical", help="list the librarian's required critical findings")
     critical.add_argument("--area", action="append", default=[], help="repeat for multiple areas")
