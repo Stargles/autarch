@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SETTINGS = Path(os.environ.get("AUTARCH_BRIDGE_SETTINGS") or Path.home() / ".config" / "autarch" / "bridge.json")
 API = "https://discord.com/api/v10"
 MAX = 1900
+SELFTEST_REQUEST_LOG = "AUTARCH_SELFTEST_DISCORD_LOG"
 FormEncoder = Callable[[dict], tuple[bytes, str]]
 
 
@@ -46,6 +47,11 @@ def settings() -> dict:
 
 def _req(method: str, path: str, token: str, body: dict | None = None,
          *, data: bytes | None = None, content_type: str = "application/json") -> object:
+    if log := os.environ.get(SELFTEST_REQUEST_LOG):
+        # Report even attempts caught by a worker or the feed's retry/error handling.
+        with Path(log).open("a", encoding="utf-8") as f:
+            f.write(f"{method}\n")
+        raise DiscordError(f"selftest blocked an unmocked Discord {method} request")
     if data is None and body is not None:
         data = json.dumps(body).encode()
     for attempt in range(5):

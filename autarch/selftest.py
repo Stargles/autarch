@@ -2109,10 +2109,12 @@ def check_memguard(tmp: Path) -> None:
     with (patch.object(worker, "WORKERS", state / "workers"), patch.object(worker, "STATE", state),
           patch.object(worker, "RESULTS", state / "results"), patch.object(worker, "ROOT", tmp / "no-stop-here"),
           patch.object(worker.nowindow, "install"), patch.object(worker, "perform") as perform,
+          patch.object(worker.discord, "new_thread") as create,
           patch.object(worker, "WRAPUP", state / "wrapup"), patch.object(mg, "LOG", log),
           patch.object(mg, "available_mb", return_value=1000)):
         assert worker.run_detached("f" * 32) == 4
         perform.assert_not_called()
+        create.assert_not_called()
         row = json.loads((state / "results" / f"{'f' * 32}.json").read_text(encoding="utf-8"))
         assert "REFUSED (memory guard)" in row["report"] and not row["memory_cap_hit"], row
         assert "use without --no-wait to queue" in row["report"], row
@@ -2137,9 +2139,19 @@ def check_memguard(tmp: Path) -> None:
     req = dict(req, title="Agent leaves a render behind", brief="write the file", heavy=False)
     (state / "tmp" / f"worker-{'9' * 32}.json").write_text(json.dumps(req), encoding="utf-8")
     report = state / "results" / f"{'9' * 32}.json"
+    thread_id = "render-workflow"
+
+    def create_workflow(role, title, message, *, on_create):
+        assert role == "workflows" and message == "Working."
+        assert title == "\U0001f6e0 Agent leaves a render behind · codex · working"
+        on_create(thread_id)
+        return thread_id, [thread_id]
+
     with (patch.object(worker, "WORKERS", state / "workers"), patch.object(worker, "STATE", state),
           patch.object(worker, "RESULTS", state / "results"), patch.object(worker, "ROOT", tmp / "no-stop-here"),
           patch.object(worker.nowindow, "install"), patch.object(worker, "perform", side_effect=perform),
+          patch.object(worker.discord, "new_thread", side_effect=create_workflow) as create,
+          patch.object(worker.discord, "post_to") as post, patch.object(worker.discord, "edit_thread") as edit,
           patch.object(mg, "LOG", log), patch.object(mg, "HEAVY_LOCK", state / "test-heavy.lock"),
           patch.object(mg, "available_mb", return_value=100000)):
         assert worker.run_detached("9" * 32) == 1, report.read_text("utf-8")
@@ -2151,6 +2163,13 @@ def check_memguard(tmp: Path) -> None:
         _winapi.CloseHandle(handles[0])
     row = json.loads((state / "results" / f"{'9' * 32}.json").read_text(encoding="utf-8"))
     assert "[guard] 1 process(es) still running at the end were ended with the job (python.exe)" in row["report"], row
+    assert row["workflow_thread_id"] == thread_id
+    create.assert_called_once()
+    post.assert_called_once()
+    assert post.call_args.args[0] == thread_id and "**Failed**" in post.call_args.args[1]
+    assert post.call_args.args[1].endswith(" · exit 1")
+    edit.assert_called_once_with(thread_id, name="❌ Agent leaves a render behind · codex · working",
+                                 archived=True, locked=True)
 
     # 6. Orphan sweep uses fake handles and isolated registry state. Only a verified live chain may be swept,
     #    leaf first. Reused/exited parents, worker and runner launchers, and other Job Objects are protected.
@@ -4253,9 +4272,30 @@ def check_pacing(tmp):
 
 
 def main() -> int:
+    import discord
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--require-clean", action="store_true", help="refuse to load uncommitted code")
     args = ap.parse_args()
+    scratch = HERE / "state" / "tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="selftest-", dir=scratch, ignore_cleanup_errors=True) as folder:
+        tmp = Path(folder)
+        request_log = tmp / "discord-requests.log"
+        # The copied runner and any Python children inherit the same block and audit file.
+        with patch.dict(os.environ, {discord.SELFTEST_REQUEST_LOG: str(request_log)}):
+            problems = run_checks(tmp, require_clean=args.require_clean)
+        if request_log.exists():
+            methods = ", ".join(request_log.read_text(encoding="utf-8").splitlines())
+            problems.append(f"blocked unmocked Discord requests ({methods}); mock them in the selftest")
+    if problems:
+        print("SELFTEST FAILED\n" + "\n".join(problems))
+        return 1
+    print("SELFTEST PASSED")
+    return 0
+
+
+def run_checks(tmp: Path, *, require_clean: bool) -> list[str]:
     problems = []
     for f in sorted([*HERE.glob("*.py"), *HERE.glob("*.pyw")]):
         try:
@@ -4266,15 +4306,12 @@ def main() -> int:
         problems.append("health process test did not exclude desktop Codex or preserve fallback")
     if not problems and not check_opencode_retry():
         problems.append("opencode retry classifier or thread-name limit check failed")
-    if args.require_clean:
+    if require_clean:
         status = subprocess.run(["git", "status", "--porcelain", "--", "autarch", "start.ps1"], cwd=ROOT,
                                 capture_output=True, text=True, creationflags=NO_WINDOW)
         if status.returncode != 0 or status.stdout.strip():
             problems.append("could not verify clean committed code:\n" + (status.stdout or status.stderr).strip())
     if not problems:
-        scratch = HERE / "state" / "tmp"
-        scratch.mkdir(parents=True, exist_ok=True)
-        tmp = Path(tempfile.mkdtemp(prefix="selftest-", dir=scratch))
         try:
             check_tell_parser(tmp)
             check_tell_attachments(tmp)
@@ -4329,13 +4366,7 @@ def main() -> int:
         except AssertionError as e:
             frame = traceback.extract_tb(e.__traceback__)[-1]
             problems.append(f"selftest check failed at {frame.name}:{frame.lineno}: {e or frame.line}")
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-    if problems:
-        print("SELFTEST FAILED\n" + "\n".join(problems))
-        return 1
-    print("SELFTEST PASSED")
-    return 0
+    return problems
 
 
 if __name__ == "__main__":
