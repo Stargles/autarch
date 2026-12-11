@@ -144,6 +144,11 @@ with `python ops/browser/autarch_browser.py stop` or by closing its pages, never
 msedge (force-killing leaves ghost windows in Alt+Tab), stop every process you
 started, and delete your scratch files. Verify load-bearing facts against primary sources. Finish with a short plain report: what you did, which files you changed or
 created, and anything you could not verify.
+Making anything a customer will see (video, product, listing, page, post): follow the proven winners' method
+literally - their tools, structure and pace - and log every substitution with why and its tested quality cost
+(docs/VENTURE-PROCESS.md section 0). If you cannot perceive what the customer perceives (motion, sound, the printed
+page, the product in use), say CANNOT JUDGE instead of passing it. Judge the first impression (first second, cover,
+first screen) side by side with the winner's.
 Customer-facing text (listings, pages, guides, posts, emails, video scripts) follows docs/WRITING.md (no AI-sounding phrasing); check your text against its banned list before you finish.
 If you put anything live or start an open loop outside this repo (a new account, channel, listing, page, post, comment, submission for review, message awaiting a reply), add or update its row in ops/WATCHLIST.md before you finish (follow that file's format), and say so in your report.
 A very long job may stop at a clean point instead of running out of room. If you do, end your final report with a line `HANDOFF NOTE` followed by what is done, what is left and which files you touched; one continuation worker will pick it up from there. If the job is nearly finished, just finish it.
