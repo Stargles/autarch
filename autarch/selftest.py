@@ -3604,6 +3604,13 @@ def check_librarian(tmp: Path) -> None:
             assert "Critical findings checked and not relevant:" in stage[3]
             assert stage[3].index("## Primary references to study first") < stage[3].index("## Rules that apply")
             assert worker.LIBRARIAN_MAKER_INSTRUCTION in stage[3]
+            gap_send = 'python autarch/msg.py send principal "<lane/job>: kb gap - <question>; '
+            assert gap_send in stage[3] and f'" --from {run_id}`' in stage[3]
+            assert f"maker's job title ({base.title})" in stage[3]
+            assert "If none qualify, send nothing." in stage[3]
+            assert "at most once for this job" in stage[3]
+            assert "Combine qualifying gaps in one short" in stage[3]
+            assert stage[3].index("After writing the pack") < stage[3].index(gap_send)
             assert all(detail in stage[3] for detail in ("evidence IDs to the exact source notes",
                        "exact video", "prior attempt with its", "what to compare against",
                        "best available substitute", "Optional background only", "every making or critic job",

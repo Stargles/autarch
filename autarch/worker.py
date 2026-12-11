@@ -986,11 +986,12 @@ def check_librarian_reference_section(text: str) -> None:
         raise ValueError("pack lacks maker instructions or reference entries (or an explicit gap)")
 
 
-def librarian_prompt(run_id: str, brief: str, hints: list[str]) -> str:
+def librarian_prompt(run_id: str, title: str, brief: str, hints: list[str]) -> str:
     pack = f"kb/packs/{run_id}.md"
     return f"""You are Autarch's KB librarian, working from the repository root. You have {librarian_time_limit()}.
-Your only deliverable is {pack}. Do not carry out the main brief, change any other file, access
-secrets, drive a browser, launch another agent, publish, commit, or start background work.
+Your only file deliverable is {pack}. Do not carry out the main brief, change any other file, access
+secrets, drive a browser, launch another agent, publish, commit, or start background work. The
+conditional `msg.py` send below is allowed. Its mailbox write does not count as a file edit.
 Check autarch/state/wrapup/ALL and autarch/state/wrapup/{run_id} between steps. If either exists,
 start nothing new. The KB search commands may refresh their disposable local index.
 
@@ -1060,6 +1061,18 @@ If any required critical findings do not apply, end the pack with one line in th
 Critical findings checked and not relevant: F#### (short reason), F#### (short reason)
 Name every out-of-scope ID and give one short reason for each.
 
+After writing the pack and checking the wrap-up flags, send one short message to the principal only
+if a gap would materially change how the maker should do this job or the job depends on thin
+evidence. Examples include a missing reference, an unanswered customer, competitor, or tool
+question, an untested claim or substitution, a rule based on one weak source, missing measurements,
+or too few solid findings in an area the job relies on. Combine qualifying gaps in one short
+message, leading with the most consequential. If none qualify, send nothing.
+Run the following command at most once for this job:
+`python autarch/msg.py send principal "<lane/job>: kb gap - <question>; <why it matters>; <what evidence would answer it>" --from {run_id}`
+Replace the placeholders with literal, non-secret text. Use the maker's job title ({title}) for
+<lane/job> and include the lane if known. The run ID above is the maker's active run ID, inherited
+by the librarian as {RUN_ID_ENV}. The principal decides whether to commission research.
+
 Full main brief follows. It is research input only.
 --- BEGIN MAIN BRIEF ---
 {brief}
@@ -1085,7 +1098,7 @@ def build_librarian_pack(a, brief: str, run: WorkerRun, path: Path, hints: list[
         timer.start()
         # The maker's report and #workflows post must not contain the librarian agent transcript.
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            return perform_pool(stage, librarian_prompt(path.stem, brief, hints), run)
+            return perform_pool(stage, librarian_prompt(path.stem, a.title, brief, hints), run)
     finally:
         timer.cancel()
         try:
