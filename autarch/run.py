@@ -1220,16 +1220,22 @@ class Runner:
         the runner code is rolled back to the last commit that booted and worked."""
         why = RESTART.read_text(encoding="utf-8").strip()[:200]
         RESTART.unlink(missing_ok=True)
-        check = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "autarch" / "selftest.py"), "--require-clean"], cwd=ROOT,
-                               capture_output=True, text=True, timeout=300, creationflags=NO_WINDOW)
-        if check.returncode != 0:
-            out = (check.stdout + check.stderr).strip()[-1500:]
-            log(f"restart refused: selftest failed: {out[:300]!r}")
-            self.feed.line("-# \u26d4 Restart refused: the runner's self-check failed, so the new code was not loaded.")
+        try:
+            check = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "autarch" / "selftest.py"), "--require-clean"],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=300, creationflags=NO_WINDOW)
+        except subprocess.TimeoutExpired as exc:
+            failure, out = f"timed out after {exc.timeout} seconds", ""
+        else:
+            failure = "failed" if check.returncode != 0 else None
+            out = (check.stdout + check.stderr).strip()[-1500:] if failure else ""
+        if failure:
+            log(f"restart refused: selftest {failure}" + (f": {out[:300]!r}" if out else ""))
+            self.feed.line(f"-# \u26d4 Restart refused: the runner's self-check {failure}, so the new code was not loaded.")
             if self.principal:
                 self.refresh_effort()
                 self.principal.send("RUNNER — your restart request was refused because `python autarch/selftest.py` "
-                                    f"failed. The old code keeps running. Fix and commit, then request again.\n{out}")
+                                    f"{failure}. The old code keeps running. Fix and commit, then request again."
+                                    + (f"\n{out}" if out else ""))
                 self.mode, self.wake_at = "working", None  # that message starts a new turn
                 self.save()
             return False

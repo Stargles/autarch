@@ -1889,6 +1889,12 @@ def check_memguard(tmp: Path) -> None:
             raise AssertionError(f"admitted heavy={heavy} at {avail} MB available, {reserved} MB reserved")
         except mg.Refused as e:
             assert f"only {avail} MB" in str(e), e
+    for browser in (False, True):
+        try:
+            mg.plan_cap(True, 9000, cfg, cap_mb=800, browser=browser)
+            raise AssertionError("admitted a cap below the heavy minimum")
+        except mg.Refused as e:
+            assert "800 MB" in str(e) and "--cap-mb 2048 or higher" in str(e), e
     assert mg.looks_heavy("Lamplit ep 2: render the video") and mg.looks_heavy("Kokoro TTS for ep 3", "x")
     assert not mg.looks_heavy("Research brief", "mentions ffmpeg and Blender render times")   # brief words alone
     assert not mg.looks_heavy("Check the rendered pages", "fix the listing")
@@ -2072,6 +2078,28 @@ def check_memguard(tmp: Path) -> None:
           patch.object(mg, "STATE", state), patch.object(mg, "settings", return_value=cfg),
           patch.object(mg, "available_mb", return_value=2559), patch("sys.stderr", err)):
         assert mg.main(["run", "--", sys.executable, "-c", "0"]) == mg.REFUSED_EXIT and "REFUSED" in err.getvalue()
+
+    with (patch.object(mg, "ROOT", tmp / "no-stop-here"), patch.object(mg, "settings", return_value=cfg),
+          patch.object(mg, "in_heavy_job", return_value=False), patch.object(scheduler, "admit_locked") as admit,
+          redirect_stderr(io.StringIO()) as invalid):
+        assert mg.main(["run", "--heavy", "--cap-mb", "800", "--", "ffmpeg", "-version"]) == mg.REFUSED_EXIT
+        assert "heavy cap of 800 MB" in invalid.getvalue() and "--cap-mb 2048 or higher" in invalid.getvalue()
+        assert "waiting for memory" not in invalid.getvalue()
+        admit.assert_not_called()
+
+    bundled = str(state / "bundled-ffmpeg.exe")
+    imageio = Mock()
+    imageio.get_ffmpeg_exe.return_value = bundled
+    with patch.dict(sys.modules, {"imageio_ffmpeg": imageio}), patch.object(mg.shutil, "which") as which:
+        which.return_value = str(state / "path-ffmpeg.exe")
+        assert mg._resolve_exe("ffmpeg") == which.return_value
+        which.return_value = None
+        for exe in ("ffprobe", r".\ffmpeg.exe", "other"):
+            assert mg._resolve_exe(exe) == exe
+        imageio.get_ffmpeg_exe.assert_not_called()
+        assert mg._resolve_exe("FFmpeg.exe") == bundled
+        imageio.get_ffmpeg_exe.side_effect = RuntimeError("not installed")
+        assert mg._resolve_exe("ffmpeg") == "ffmpeg"
 
     # 5. Workers: --heavy or a render/TTS brief asks for a heavy job, a refusal never starts the agent and is
     #    reported, and the guard line lands in the result.
@@ -2910,16 +2938,24 @@ def check_handoff_restart(tmp: Path) -> None:
         runner.post_report = Mock()
         runner.launch_successor = Mock(return_value=True)
 
-        request.write_text("uncommitted update", encoding="utf-8")
-        check.return_value = subprocess.CompletedProcess([], 1, "", "unclean")
-        runner.on_result(result)
-        assert runner.rt["session_id"] == "old-session" and not request.exists()
-        assert "restart request was refused" in old.send.call_args.args[0]
+        for error, detail in ((None, "unclean"), (subprocess.TimeoutExpired([], 300, output=b"partial"),
+                                                 "timed out after 300 seconds")):
+            request.write_text("unverified update", encoding="utf-8")
+            check.return_value = subprocess.CompletedProcess([], 1, "", "unclean")
+            check.side_effect = error
+            old.send.reset_mock()
+            runner.on_result(result)
+            assert runner.rt["session_id"] == "old-session" and not request.exists()
+            old.send.assert_called_once()
+            message = old.send.call_args.args[0]
+            assert "restart request was refused" in message and detail in message
+            assert runner.mode == "working" and runner.wake_at is None
+            old.close.assert_not_called()
+            runner.launch_successor.assert_not_called()
         pending_before = pending.read_bytes()
-        old.close.assert_not_called()
-        runner.launch_successor.assert_not_called()
 
         request.write_text("reviewed update", encoding="utf-8")
+        check.side_effect = None
         check.return_value = subprocess.CompletedProcess([], 0, "SELFTEST PASSED", "")
         try:
             runner.on_result(result)

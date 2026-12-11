@@ -17,7 +17,7 @@ A running job ends only by its own cap or its own end. Events go to autarch/stat
   python autarch/memguard.py run [--heavy] [--cap-mb N] [--title TEXT] -- COMMAND [ARGS ...]
   python autarch/memguard.py status
 
-`run` returns the command's exit code (75 = refused: not enough free memory or all heavy slots are in use;
+`run` returns the command's exit code (75 = refused: invalid heavy cap, insufficient memory, or admission busy;
 130 = interrupted). It prints "memory cap hit" when the job reached its cap.
 """
 from __future__ import annotations
@@ -430,11 +430,22 @@ def looks_heavy(*texts: str) -> bool:
 
 # ---------------------------------------------------------------------------------------------------- admission
 
+def _check_heavy_cap(cap_mb: int, cfg: dict) -> None:
+    minimum = cfg["heavy_min_mb"]
+    if cap_mb < minimum:
+        raise Refused(f"heavy cap of {cap_mb} MB is below guard.heavy_min_mb ({minimum} MB). "
+                      f"Use --cap-mb {minimum} or higher.")
+
+
 def plan_cap(heavy: bool, avail_mb: int, cfg: dict, cap_mb: int | None = None, reserved_mb: int = 0,
              *, browser: bool = False) -> int:
     """Browser: require startup headroom independent of the cap. Other heavy jobs can shrink to
     fit, and other light jobs only need startup headroom. All keep the owner floor and running
     heavy headroom free."""
+    cap = cap_mb or cfg["browser_job_memory_mb" if browser else
+                       "worker_job_memory_mb" if heavy else "light_job_memory_mb"]
+    if heavy:
+        _check_heavy_cap(cap, cfg)
     floor = cfg["min_free_mb"]
     if recovery := _owner_recovery(cfg, avail_mb):
         log("OWNER-HOLD", f"{avail_mb} MB schedulable; {recovery}")
@@ -442,15 +453,12 @@ def plan_cap(heavy: bool, avail_mb: int, cfg: dict, cap_mb: int | None = None, r
     free = avail_mb - reserved_mb
     held = f" ({reserved_mb} MB more is held for running heavy jobs)" if reserved_mb else ""
     if heavy and not browser:
-        cap = min(cap_mb or cfg["worker_job_memory_mb"], free - floor)
+        cap = min(cap, free - floor)
         if cap < cfg["heavy_min_mb"]:
             raise Refused(f"only {avail_mb} MB of memory is available{held}; a heavy job needs at least "
                           f"{cfg['heavy_min_mb'] + floor} MB ({cfg['heavy_min_mb']} MB cap + {floor} MB kept free "
                           "for Kevin). Wait for memory to free up.")
         return cap
-    cap = cap_mb or cfg["browser_job_memory_mb" if browser else "light_job_memory_mb"]
-    if heavy and cap < cfg["heavy_min_mb"]:
-        raise Refused(f"requested heavy cap is below guard.heavy_min_mb ({cfg['heavy_min_mb']} MB)")
     # The cap is a kill ceiling, not a reservation.
     need = cfg["browser_admit_mb"] if browser else min(cap, cfg.get("light_admit_mb", cap))
     budget = "browser headroom" if browser else "headroom"
@@ -1041,20 +1049,34 @@ def _stream(s):
         return subprocess.DEVNULL
 
 
+def _resolve_exe(exe: str) -> str:
+    if found := shutil.which(exe):
+        return found
+    if exe.lower() in ("ffmpeg", "ffmpeg.exe"):
+        try:
+            from imageio_ffmpeg import get_ffmpeg_exe
+            return get_ffmpeg_exe()
+        except (ImportError, RuntimeError):
+            pass  # Optional dependency. Let the usual launch error report the missing command.
+    return exe  # imageio-ffmpeg does not supply ffprobe
+
+
 def run(cmd: list[str], *, heavy: bool = False, cap_mb: int | None = None, title: str | None = None) -> int:
     """Run a guarded command and return its exit code (REFUSED_EXIT if not admitted)."""
     if (ROOT / "STOP").exists():
         print("memguard: REFUSED: STOP is set.", file=sys.stderr)
         return REFUSED_EXIT
-    exe = shutil.which(cmd[0]) or cmd[0]
-    cmd = (["cmd.exe", "/d", "/c"] if exe.lower().endswith((".cmd", ".bat")) else []) + [exe, *cmd[1:]]
-    label = "run " + (title or Path(exe).name)[:120]   # never log raw command lines
+    label = "run " + (title or Path(cmd[0]).name)[:120]   # never log raw command lines
     job = lock = None
     if heavy and in_heavy_job():
         log("NESTED", f"{label} (heavy): reusing the parent job's heavy slot and memory cap"
                       + (f" (ignoring --cap-mb {cap_mb})" if cap_mb is not None else ""))
     else:
         try:
+            if heavy:
+                # Reject an impossible cap before the scheduler classifies it as a wait.
+                cfg = settings()
+                _check_heavy_cap(cap_mb or cfg["worker_job_memory_mb"], cfg)
             import scheduler
             from worker import pending_workers
             row = {"registry": "", "title": label, "heavy": heavy, "cap_mb": cap_mb,
@@ -1066,6 +1088,8 @@ def run(cmd: list[str], *, heavy: bool = False, cap_mb: int | None = None, title
             return REFUSED_EXIT
     rc, result = 1, None
     try:
+        exe = _resolve_exe(cmd[0])
+        cmd = (["cmd.exe", "/d", "/c"] if exe.lower().endswith((".cmd", ".bat")) else []) + [exe, *cmd[1:]]
         # With a console the child shares it (no new window; Ctrl+C reaches both). Without one it gets a hidden
         # console, so hand it our own stdio explicitly.
         console = has_console()

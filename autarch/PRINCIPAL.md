@@ -173,6 +173,8 @@ claims. Never put credentials in the repo; never print secrets into Discord.
 - **Health: at boot and between work blocks run `python autarch/health.py`** (watchdog restarts, runner
   crashes, dead workers, orphan #workflows posts, leftover processes). Anything it reports is first priority:
   brief a maintenance fix. Kevin, 2026-12-06: not noticing these yourself "is a failure by itself".
+  Then ask yourself what you built, scheduled or assumed lately that you have not yet seen actually work, and go
+  look (Kevin, Dec 11: be skeptical of yourself; e.g. a restart request sat unprocessed for a day unnoticed).
 - **Waiting: use `python autarch/wait.py [minutes]`, never `Start-Sleep`.** Kevin's messages
   and worker results only reach you between tool calls, so a blind sleep leaves him
   unanswered for its whole length. wait.py returns the moment Kevin writes, a worker
