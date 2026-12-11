@@ -9,6 +9,7 @@
   python autarch/tell.py approval --title "Open an Etsy shop?" "why, cost, risk, alternatives"
         ONLY for spending money or a critical decision -> its own post in #approvals (rare;
         an answer may take weeks: never wait for one)
+        Add --attach <file> (repeatable) to include files in the post under the chat rules above.
   python autarch/tell.py approval --task --title "Create a Gumroad API token" "exact steps, why no other route"
         ONLY for something essential that only Kevin can physically do and no other route
         exists (rare; keep his intervention to a bare minimum)
@@ -78,7 +79,8 @@ def _attach_path(path: Path) -> Path:
     return candidate
 
 
-def _attachment_form(text: str, paths: list[Path]) -> tuple[bytes, str]:
+def _attachment_form(payload: dict, paths: list[Path], *,
+                     forum: bool = False) -> tuple[bytes, str]:
     nonce = uuid.uuid4().hex
     boundary = f"----AutarchForm{nonce}"
     attachments, files = [], []
@@ -104,15 +106,28 @@ def _attachment_form(text: str, paths: list[Path]) -> tuple[bytes, str]:
         if size >= 25 * 1024 * 1024:
             raise ValueError("Discord requests are limited to 25 MiB; send fewer attachments at once")
         files.append(part)
-    payload = json.dumps({"content": text, "allowed_mentions": {"parse": []},
-                          "nonce": nonce[:24], "enforce_nonce": True, "attachments": attachments}).encode("utf-8")
+    if forum:
+        payload = {**payload, "message": {**payload["message"], "attachments": attachments}}
+    else:
+        payload = {**payload, "nonce": nonce[:24], "enforce_nonce": True, "attachments": attachments}
+    encoded = json.dumps(payload).encode("utf-8")
     head = (f"--{boundary}\r\n"
             'Content-Disposition: form-data; name="payload_json"\r\n'
             "Content-Type: application/json\r\n\r\n").encode("ascii")
     tail = f"--{boundary}--\r\n".encode("ascii")
-    if size + len(head) + len(payload) + 2 + len(tail) > 25 * 1024 * 1024:
+    if size + len(head) + len(encoded) + 2 + len(tail) > 25 * 1024 * 1024:
         raise ValueError("Discord requests are limited to 25 MiB; send fewer attachments at once")
-    return b"".join([head, payload, b"\r\n", *files, tail]), f"multipart/form-data; boundary={boundary}"
+    return b"".join([head, encoded, b"\r\n", *files, tail]), f"multipart/form-data; boundary={boundary}"
+
+
+def _prepare_attachments(parser: argparse.ArgumentParser, payload: dict,
+                         paths: list[Path], *, forum: bool = False) -> tuple[bytes, str]:
+    try:
+        return _attachment_form(payload, [_attach_path(path) for path in paths], forum=forum)
+    except (OSError, RuntimeError):
+        parser.error("cannot read attachment; check that each file exists and is readable")
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 def _post_attachments(chunks: list[str], data: bytes, content_type: str) -> list[str]:
@@ -161,7 +176,8 @@ def _save_records(recs: list[dict]) -> None:
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs), encoding="utf-8")
 
 
-def approval(title: str, text: str, *, task: bool, keep_urls: list[str]) -> int:
+def approval(title: str, text: str, *, task: bool, keep_urls: list[str],
+             encode_form: discord.FormEncoder | None = None) -> int:
     aid = time.strftime("A%Y%m%d-%H%M%S")
     taken = {r["id"] for r in _records()}
     base, n = aid, 1
@@ -173,7 +189,8 @@ def approval(title: str, text: str, *, task: bool, keep_urls: list[str]) -> int:
     head = ("**Task only you can do**" if task else "**Decision needed**") + f" · `{aid}`"
     foot = ("Reply in this thread when it's done, or if you're stuck."
             if task else "Reply in this thread: yes / no, and any conditions.")
-    tid, ids = discord.new_thread("approvals", f"{icon} {title}", f"{head}\n{text}\n\n-# {foot}")
+    tid, ids = discord.new_thread("approvals", f"{icon} {title}", f"{head}\n{text}\n\n-# {foot}",
+                                  encode_form=encode_form)
     _append("approvals.jsonl", {"id": aid, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "kind": kind,
                                 "title": title, "text": text, "thread": tid, "messages": ids, "state": "pending",
                                 **({"keep_urls": keep_urls} if keep_urls else {})})
@@ -225,7 +242,7 @@ def main(argv: list[str]) -> int:
     if kind in {"chat", "log", "approval"}:
         parser.add_argument("--file", type=Path)
         parser.add_argument("text", nargs="*")
-    if kind == "chat":
+    if kind in {"chat", "approval"}:
         parser.add_argument("--attach", type=Path, action="append", default=[])
     if kind == "approval":
         parser.add_argument("--title")
@@ -249,25 +266,23 @@ def main(argv: list[str]) -> int:
                     parser.error(f"approval {field} must not start with '-'")
                 if len(value) < 10:
                     parser.error(f"approval {field} must be at least 10 characters")
+            def encode_form(payload: dict) -> tuple[bytes, str]:
+                return _prepare_attachments(parser, payload, args.attach, forum=True)
+
+            return approval(title, text, task=args.task, keep_urls=args.keep_url,
+                            encode_form=encode_form if args.attach else None)
         elif kind in {"chat", "log"} and not text:
             parser.error("nothing to send")
         if kind == "chat" and args.attach:
             chunks = discord._chunks(text)
-            try:
-                paths = [_attach_path(path) for path in args.attach]
-                form = _attachment_form(chunks[0], paths)
-            except (OSError, RuntimeError):
-                parser.error("cannot read attachment; check that each file exists and is readable")
-            except ValueError as exc:
-                parser.error(str(exc))
+            form = _prepare_attachments(parser, {"content": chunks[0], "allowed_mentions": {"parse": []}},
+                                        args.attach)
     except SystemExit as exc:
         return exc.code
 
     if kind == "inbox":
         inbox()
         return 0
-    if kind == "approval":
-        return approval(title, text, task=args.task, keep_urls=args.keep_url)
     if kind == "decide":
         return decide([args.id, args.outcome, *args.note])
     if kind == "approvals":

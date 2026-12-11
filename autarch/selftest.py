@@ -3674,16 +3674,30 @@ def check_tell_attachments(tmp: Path) -> None:
     else:
         refusals.append(("alias.jpg", "inside secrets/"))
 
+    def read_form(upload):
+        content_type = upload.kwargs["content_type"]
+        assert content_type.startswith("multipart/form-data; boundary=")
+        parts = BytesParser(policy=policy.default).parsebytes(
+            f"Content-Type: {content_type}\r\n\r\n".encode("ascii") + upload.kwargs["data"])
+        payload, *files = parts.iter_parts()
+        return json.loads(payload.get_payload(decode=True)), files
+
+    title = "Review the clip"
+    body = "Please watch this before publication."
+    approval_args = ["approval", "--title", title, body]
+
     with (chdir(root), patch.object(tell, "ROOT", root.resolve()),
           patch.object(tell, "STATE", root / "state"),
           patch.object(tell.discord, "settings",
-                       return_value={"channels": {"chat": "chat-id"}, "token": "fake"}) as settings,
+                       return_value={"channels": {"chat": "chat-id", "approvals": "forum-id"},
+                                     "token": "fake"}) as settings,
           patch.object(tell.discord, "_req", side_effect=[{"id": "with-files"}, {"id": "remainder"}]) as request,
           redirect_stdout(io.StringIO())):
-        for bad_path, message in refusals:
-            with redirect_stderr(io.StringIO()) as errors:
-                assert tell.main(["chat", "Review", "--attach", "clip.MP4", "--attach", bad_path]) == 2
-            assert message in errors.getvalue(), (bad_path, errors.getvalue())
+        for argv in (["chat", "Review"], approval_args):
+            for bad_path, message in refusals:
+                with redirect_stderr(io.StringIO()) as errors:
+                    assert tell.main([*argv, "--attach", "clip.MP4", "--attach", bad_path]) == 2
+                assert message in errors.getvalue(), (argv, bad_path, errors.getvalue())
         with redirect_stderr(io.StringIO()) as errors:
             assert tell.main(["log", "Review", "--attach", "clip.MP4"]) == 2
         assert "unrecognized arguments" in errors.getvalue()
@@ -3696,12 +3710,7 @@ def check_tell_attachments(tmp: Path) -> None:
         assert tell.main(["chat", "--attach", "clip.MP4", text, "--attach", "still image.png"]) == 0
         upload, followup = request.call_args_list
         assert upload.args == ("POST", "/channels/chat-id/messages", "fake")
-        content_type = upload.kwargs["content_type"]
-        assert content_type.startswith("multipart/form-data; boundary=")
-        form = BytesParser(policy=policy.default).parsebytes(
-            f"Content-Type: {content_type}\r\n\r\n".encode("ascii") + upload.kwargs["data"])
-        payload_part, clip, image = form.iter_parts()
-        payload = json.loads(payload_part.get_payload(decode=True))
+        payload, (clip, image) = read_form(upload)
         chunks = tell.discord._chunks(text)
         assert payload["content"] == chunks[0] and payload["allowed_mentions"] == {"parse": []}
         assert payload["attachments"] == [{"id": 0, "filename": "clip.MP4"},
@@ -3713,6 +3722,24 @@ def check_tell_attachments(tmp: Path) -> None:
         assert followup.args == (*upload.args, {"content": chunks[1], "allowed_mentions": {"parse": []}})
         outbox = json.loads((root / "state" / "outbox.jsonl").read_text(encoding="utf-8"))
         assert (outbox["text"], outbox["messages"]) == (text, ["with-files", "remainder"])
+
+        request.reset_mock()
+        request.side_effect = [{"id": "approval-thread"}]
+        assert tell.main([*approval_args, "--attach", "clip.MP4", "--attach", "still image.png"]) == 0
+        request.assert_called_once()
+        upload = request.call_args
+        assert upload.args == ("POST", "/channels/forum-id/threads", "fake")
+        starter, (clip, image) = read_form(upload)
+        assert set(starter) == {"name", "message"} and starter["name"].endswith(title)
+        message = starter["message"]
+        assert body in message["content"] and message["allowed_mentions"] == {"parse": []}
+        assert message["attachments"] == payload["attachments"]
+        assert [(part.get_param("name", header="Content-Disposition"), part.get_filename(),
+                 part.get_payload(decode=True)) for part in (clip, image)] == [
+            ("files[0]", "clip.MP4", b"clip data"), ("files[1]", "still_image.png", b"image data")]
+        record, = tell._records()
+        assert (record["kind"], record["state"], record["thread"], record["messages"]) == (
+            "decision", "pending", "approval-thread", ["approval-thread"])
 
 
 def main() -> int:

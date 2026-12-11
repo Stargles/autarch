@@ -70,6 +70,7 @@ Post a decision with `python autarch/tell.py approval --title "<the question, in
 words>" "<why, cost, risk, alternatives>"`, and a hands-on step with
 `python autarch/tell.py approval --task --title "<what to do>" "<exact steps; why no other
 route>"`. Each becomes its own post in #approvals. This should be rare.
+Add `--attach <file>` for clips (repeatable).
 
 **Never expect a timely answer to an approval. It may take weeks.** Posting one parks that
 one action; it is never a reason to wait, sleep, end a turn or slow down. Plan as if the

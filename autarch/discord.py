@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SETTINGS = Path(os.environ.get("AUTARCH_BRIDGE_SETTINGS") or Path.home() / ".config" / "autarch" / "bridge.json")
 API = "https://discord.com/api/v10"
 MAX = 1900
+FormEncoder = Callable[[dict], tuple[bytes, str]]
 
 
 class DiscordError(RuntimeError):
@@ -112,12 +113,17 @@ def get_thread(thread_id: str) -> dict:
 
 
 def new_thread(forum_role: str, title: str, text: str,
-               *, on_create: Callable[[str], None] | None = None) -> tuple[str, list[str]]:
-    """Create a forum post. Returns (thread id, message ids)."""
-    s = settings()
+               *, on_create: Callable[[str], None] | None = None,
+               encode_form: FormEncoder | None = None) -> tuple[str, list[str]]:
+    """Create a forum post, optionally encoding files in its starter message."""
     parts = _chunks(text)
-    th = _req("POST", f"/channels/{s['channels'][forum_role]}/threads", s["token"],
-              {"name": title[:100], "message": {"content": parts[0], "allowed_mentions": {"parse": []}}})
+    payload = {"name": title[:100], "message": {"content": parts[0], "allowed_mentions": {"parse": []}}}
+    request = {"body": payload}
+    if encode_form is not None:
+        data, content_type = encode_form(payload)
+        request = {"data": data, "content_type": content_type}
+    s = settings()
+    th = _req("POST", f"/channels/{s['channels'][forum_role]}/threads", s["token"], **request)
     if on_create:
         on_create(th["id"])  # record ownership before attempting any follow-up messages
     ids = [th["id"]]  # a forum post's starter message shares the thread id
