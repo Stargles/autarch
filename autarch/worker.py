@@ -713,7 +713,7 @@ class WorkerRun:
         self.job = self.lock = None     # the memory guard: every process this run starts lives in self.job
         self.browser_lock = None
         self.guard_result = None
-        self.queued_post = None
+        self.pending_post = None
         self.kb_context = ""
         self.kb_failed = False
         self.kb_pack = False
@@ -793,6 +793,21 @@ class WorkerRun:
             print("Wrapped up before admission.")
             raise SystemExit(0)
 
+    def show_post_stage(self, a, stage: str, message: str) -> None:
+        # Only the pool posts the full brief, after its own checks and redaction.
+        label = self.record["pool"]
+        task = a.title[:60] if label != "claude_api" else "Claude API worker"
+        title = fit_name(f"🛠 {task} · {label} · {stage}")
+        self.pending_post = title
+        try:
+            if tid := self.record.get("thread_id"):
+                discord.edit_thread(tid, name=title)
+                discord.edit_message(tid, tid, message)
+            else:
+                discord.new_thread("workflows", title, message, on_create=self.bind_thread)
+        except Exception as exc:
+            print(f"[worker] could not show workflow stage: {exc}", file=sys.stderr)
+
     def await_guard(self, a):
         announced = False
         while why := self.guard(a, a.brief):
@@ -801,26 +816,17 @@ class WorkerRun:
             if not announced:
                 announced = True
                 print(f"Queued: {why}")
-                # The full brief is posted by the pool after its own checks and redaction.
-                label = self.record["pool"]
-                task = a.title[:60] if label != "claude_api" else "Claude API worker"
-                title = f"🛠 {task} · {label} · queued"
-                self.queued_post = title
-                try:
-                    discord.new_thread("workflows", fit_name(title), f"Queued: {why}", on_create=self.bind_thread)
-                except Exception as exc:
-                    print(f"[worker] could not open queued post: {exc}", file=sys.stderr)
+                self.show_post_stage(a, "queued", f"Queued: {why}")
             until = time.monotonic() + scheduler.RETRY_SECONDS
             while (remaining := until - time.monotonic()) > 0:
                 self.check_queue_cancel()
                 time.sleep(min(1, remaining))
         if announced:
             print("Admitted from queue.")
-            if tid := self.record.get("thread_id"):
-                try:
-                    discord.edit_message(tid, tid, "Admitted from queue. Starting worker.")
-                except Exception as exc:
-                    print(f"[worker] could not update queued post: {exc}", file=sys.stderr)
+        if wants_librarian(a):
+            self.show_post_stage(a, "librarian", "Librarian gathering references.")
+        else:
+            self.show_post_stage(a, "working", "Working.")
         return None
 
     def end_guard(self) -> str:
@@ -1448,8 +1454,8 @@ def run_request(a, run_id: str) -> int:
                     except (OSError, ValueError, KeyError, TypeError) as exc:
                         print(f"[sleep] Could not save checkpoint ({type(exc).__name__}).", file=sys.stderr)
                         rc = 4
-                if run.queued_post and (tid := run.record.get("thread_id")) and not run.stop_requested():
-                    close_post(tid, run.queued_post, rc == 0, run.record["started"], run,
+                if run.pending_post and (tid := run.record.get("thread_id")) and not run.stop_requested():
+                    close_post(tid, run.pending_post, rc == 0, run.record["started"], run,
                                detail=" · wrapped up before launch" if rc == 0 else f" · exit {rc}")
                 RESULTS.mkdir(parents=True, exist_ok=True)
                 output, stderr = out.getvalue(), err.getvalue()
@@ -1824,6 +1830,10 @@ def open_post(task: str, label: str, effort: str, brief: str, run: WorkerRun):
     try:
         if tid := run.record.get("thread_id"):
             discord.edit_thread(tid, name=fit_name(title))
+            try:
+                discord.edit_message(tid, tid, "Working.")
+            except Exception as e:
+                print(f"[worker] could not update workflow starter: {e}", file=sys.stderr)
             discord.post_to(tid, opening)
         else:
             discord.new_thread("workflows", fit_name(title), opening, on_create=run.bind_thread)
@@ -1840,7 +1850,7 @@ def close_post(tid, title: str, ok: bool, started: float, run: WorkerRun, *, det
         mark = "✅" if ok else "❌"
         discord.post_to(tid, f"{mark} **{'Finished' if ok else 'Failed'}** after {mins} min{detail}")
         discord.edit_thread(tid, name=fit_name(mark + title[1:]), archived=True, locked=True)
-        run.queued_post = None
+        run.pending_post = None
     except Exception as e:
         print(f"[worker] discord update failed: {e}", file=sys.stderr)
 

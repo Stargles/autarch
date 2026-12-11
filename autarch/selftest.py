@@ -2456,7 +2456,7 @@ def check_scheduler(tmp: Path) -> None:
         for control in ("recover", "stop", "wrap"):
             memory.return_value = 1000
             run = worker.WorkerRun(control, control)
-            args = argparse.Namespace(title=control, brief="small task")
+            args = argparse.Namespace(title=control, brief="small task", kb="worker-ops")
             def queued(role, title, message, on_create):
                 assert "Queued: waiting for memory" in message
                 assert run.job is None and run.record["status"] == "queued"
@@ -2474,8 +2474,9 @@ def check_scheduler(tmp: Path) -> None:
                     try:
                         assert run.await_guard(args) is None and control == "recover"
                         assert run.record["status"] == "running"
-                        update.assert_called_once()
+                        update.assert_called_once_with("123", "123", "Librarian gathering references.")
                         assert worker.open_post(control, "Codex", "low", args.brief, run)[0] == "123"
+                        assert update.call_args.args == ("123", "123", "Working.")
                         post.assert_called_once()
                     except SystemExit as exc:
                         assert (control, exc.code) in (("stop", 130), ("wrap", 0)) and run.job is None
@@ -3229,10 +3230,16 @@ def check_librarian(tmp: Path) -> None:
     def dispatch(a, message, run):
         calls.append((a, message, run.librarian, worker.preamble(run) + message))
         if run.librarian:
+            assert run.record["thread_id"] == "workflow"
+            create.assert_called_once()
+            assert create.call_args.args[2] == "Librarian gathering references."
             assert worker.open_post(a.title, "Fake", a.effort, message, run) == (None, "")
+            starter.assert_not_called()
+            reply.assert_not_called()
             path.write_text(generated_pack, encoding="utf-8", newline="\n")
         else:
-            worker.open_post(a.title, "Fake", a.effort, message, run)
+            assert worker.open_post(a.title, "Fake", a.effort, message, run)[0] == "workflow"
+            starter.assert_called_once_with("workflow", "workflow", "Working.")
         return 0
 
     def raw(run, areas, title):
@@ -3242,18 +3249,37 @@ def check_librarian(tmp: Path) -> None:
     base = Namespace(title="Librarian check", kb="youtube-shorts", effort="high", model="pinned",
                      zen=True, free=False, gemini=False, claude_api=False)
 
+    def new_thread(role, title, message, *, on_create):
+        assert role == "workflows" and brief not in message
+        on_create("workflow")
+
+    def admit(run, a, brief):
+        run.check_queue_cancel()
+        run.record["pool"] = "zen" if a.zen else "codex"
+        return None
+
     with (patch.object(worker, "ROOT", root), patch.object(worker, "STATE", state),
           patch.object(worker, "WRAPUP", wrap), patch.object(worker, "WORKERS", state / "workers"),
+          patch.object(worker.WorkerRun, "guard", admit),
           patch.object(worker.memguard, "Job") as stage_job, patch.object(worker.memguard, "finish") as finish,
           patch.object(worker, "_atomic_write"), patch.object(worker, "perform_pool", side_effect=dispatch),
           patch.object(worker, "load_kb_context", side_effect=raw) as load,
-          patch.object(worker.discord, "new_thread") as post, redirect_stdout(io.StringIO())):
+          patch.object(worker.discord, "new_thread", side_effect=new_thread) as create,
+          patch.object(worker.discord, "edit_thread"), patch.object(worker.discord, "edit_message") as starter,
+          patch.object(worker.discord, "post_to") as reply, redirect_stdout(io.StringIO())):
         def perform(**overrides):
             calls.clear()
-            post.reset_mock()
+            for mock in (create, starter, reply):
+                mock.reset_mock()
+            args = Namespace(**(vars(base) | overrides), brief=brief)
             run = worker.WorkerRun(run_id, base.title)
             run.job = Mock(cap_mb=1000)
-            assert worker.perform(Namespace(**(vars(base) | overrides)), brief, run) == 0
+            try:
+                assert run.await_guard(args) is None
+            except SystemExit as exc:
+                assert exc.code == 0 and worker.wrap_up_requested(run_id)
+            else:
+                assert worker.perform(args, brief, run) == 0
             return run
 
         for overrides in ({"librarian": True}, {}, {"librarian": True, "kb": None}, {"zen": False}):
@@ -3281,8 +3307,9 @@ def check_librarian(tmp: Path) -> None:
             assert "only as needed" not in main[3]
             assert run.librarian_job is None
             finish.assert_called_with(stage_job.return_value, workers=worker.WORKERS)
-            post.assert_called_once()
-            assert f"{len(pack.encode('utf-8'))} bytes" in post.call_args.args[2]
+            create.assert_called_once()
+            reply.assert_called_once()
+            assert f"{len(pack.encode('utf-8'))} bytes" in reply.call_args.args[1]
         load.assert_not_called()
 
         with patch.dict(os.environ, {"AUTARCH_TEST_LIBRARIAN_FAIL": "0"}):
@@ -3301,15 +3328,16 @@ def check_librarian(tmp: Path) -> None:
         with patch.dict(os.environ, {"AUTARCH_TEST_LIBRARIAN_FAIL": "1"}):
             perform(librarian=True)
             assert len(calls) == 1 and mechanical in calls[0][3] and brief in calls[0][3]
-            assert "Fallback: mechanical KB context" in post.call_args.args[2] and not path.exists()
+            assert "Fallback: mechanical KB context" in reply.call_args.args[1] and not path.exists()
             perform(librarian=True, kb=None)
             assert len(calls) == 1 and "WHAT AUTARCH ALREADY KNOWS" not in calls[0][3]
-            assert "Fallback: no injected context" in post.call_args.args[2]
+            assert "Fallback: no injected context" in reply.call_args.args[1]
             perform(kb_raw=True)
-            assert len(calls) == 1 and mechanical in calls[0][3] and "Librarian" not in post.call_args.args[2]
+            assert create.call_args.args[2] == "Working."
+            assert len(calls) == 1 and mechanical in calls[0][3] and "Librarian" not in reply.call_args.args[1]
         (wrap / run_id).touch()
         perform(librarian=True)
-        assert not calls and not post.called
+        assert not calls and not create.called
         (wrap / run_id).unlink()
 
     for missing in (pack.removesuffix(not_relevant), pack.replace(global_id, global_id + "9")):
