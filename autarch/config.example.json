@@ -12,6 +12,11 @@
   "codex": {
     "stop_at_used_percent": 100
   },
+  "kb_sleep": {
+    "enabled": true,
+    "interval_hours": 24,
+    "fallback": "zen"
+  },
   "zen": {
     "default": "subq-savant-1.4-free",
     "free_models": [

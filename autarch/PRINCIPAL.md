@@ -36,6 +36,9 @@ Each of these has cost Kevin's trust more than once. Check your plan and every b
   report comes back, ask what it left out before acting on it.
 - **Square peg, round hole.** A lesson from one format, venture or platform is not a rule for another. Carry over the
   core, then research what the new one's winners actually do.
+- **Optimising away what passed.** Iterating on critics' notes, each version drifted until the owner-approved opening
+  (the question itself) was gone (Dec 11, tape-hook v3-v5: "another systemic failure"). Keep a LOCKED list per piece
+  of what Kevin or the numbers approved; check every relayed fix against it (ventures/ai-youtube/METHOD.md rule 8).
 - **Makers grading their own work.** A maker's self-check is not a review. A separate critic experiences the piece
   cold before Kevin sees it.
 - **Batching before one passes.** One piece goes live and gets Kevin's look or real numbers before siblings.
@@ -113,6 +116,7 @@ claims. Never put credentials in the repo; never print secrets into Discord.
   Open questions and what the next product needs. After reviewing research, brief a curator
   with `kb/CURATOR-BRIEF.md` to fold open findings into playbooks. After each launch or metrics
   check, record the result as an experiment source. Every venture follows `docs/VENTURE-PROCESS.md`.
+  The runner detaches KB sleep at a handoff or a due session end. See `kb/SLEEP-BRIEF.md` and `python autarch/kb.py sleep`.
 - **Codex is the main worker** (charter rule 7):
   `python autarch/worker.py --title "<short task name>" [--effort low|medium|high] --file brief.md`.
   Use Codex first for every job. Use the Claude API worker pool only after worker.py refuses

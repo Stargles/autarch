@@ -1036,6 +1036,20 @@ class Runner:
             return "exit"
         return None
 
+    def maybe_kb_sleep(self, *, handoff: bool = False) -> None:
+        settings = CFG.get("kb_sleep") or {}
+        if not settings.get("enabled", True):
+            return
+        try:
+            import kb_sleep
+
+            status = kb_sleep.launch(ROOT, STATE, settings, force=handoff, at=now())
+            if status.startswith("KB sleep started"):
+                log(status)
+        except Exception as exc:
+            # Consolidation is detached maintenance, never a dependency of the next turn.
+            log(f"KB sleep dispatch failed ({type(exc).__name__})")
+
     def on_result(self, ev: dict) -> None:
         switched = ""
         if self.principal.auth == "api":
@@ -1069,6 +1083,8 @@ class Runner:
             self.shutdown("stopped by owner")
             return
         handoff_done = action == "handoff"
+        if handoff_done:
+            self.maybe_kb_sleep(handoff=True)
         if switched:
             # No new API work may be sent after this result. Preserve the session
             # even when the normal handoff would have started a fresh generation.
@@ -1128,6 +1144,7 @@ class Runner:
                            + (" (fresh session)" if long_sleep else ""))
         else:
             self.post_report(text, next_start(self.wake_at))
+        self.maybe_kb_sleep(handoff=bool(handoff_turn and long_sleep))
         if RESTART.exists() and not self.restart():
             return  # refused: the principal was told why and is working on it
         self.record_good()

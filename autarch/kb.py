@@ -282,9 +282,18 @@ def field_warnings(note):
             except ValueError:
                 warnings.append(f"{key} must be a date (YYYY-MM-DD)")
     for key, pattern in {"areas": r"[a-z0-9][a-z0-9-]*", "evidence": r"S[0-9]{4,}",
-                         "contradicts": r"F[0-9]{4,}", "tested_by": r"S[0-9]{4,}"}.items():
+                         "contradicts": r"F[0-9]{4,}", "tested_by": r"S[0-9]{4,}",
+                         "related": r"F[0-9]{4,}"}.items():
         if key in f and (not isinstance(f[key], list) or any(not re.fullmatch(pattern, v) for v in f[key])):
             warnings.append(f"invalid {key} list")
+    if "related" in f:
+        if kind != "finding":
+            warnings.append("related is only for findings")
+        related = note.items("related")
+        if note.id in related:
+            warnings.append("related links to itself")
+        if len(related) != len(set(related)):
+            warnings.append("duplicate related id")
     for area in note.items("areas"):
         if area not in AREAS:
             warnings.append(f"unknown area {area}")
@@ -458,6 +467,24 @@ class KB:
         with self.db() as db:
             self.sync(db)
             return self.matches(db, query, areas=(area,) if area else (), kind=kind, limit=limit)
+
+    def related(self, ids, limit=12):
+        """Return direct neighbours, including backlinks, without crawling a second hop."""
+        by_id = {note.id: note for note in self.notes("finding") if note.id}
+        seeds = set(ids)
+        if missing := seeds - by_id.keys():
+            raise ValueError("unknown finding(s): " + ", ".join(sorted(missing)))
+        links = defaultdict(set)
+        for ident in seeds:
+            for ref in by_id[ident].items("related"):
+                if ref in by_id and ref not in seeds:
+                    links[ref].add(ident)
+        for ident, note in by_id.items():
+            if ident not in seeds and (backlinks := seeds.intersection(note.items("related"))):
+                links[ident].update(backlinks)
+        ordered = sorted(links, key=lambda ident: (not by_id[ident].active, -len(links[ident]),
+                                                     -by_id[ident].importance, ident))
+        return [(by_id[ident], sorted(links[ident])) for ident in ordered[:limit]]
 
     @staticmethod
     def pack_critical(note, areas):
@@ -699,6 +726,9 @@ class KB:
             for ref in note.items("tested_by"):
                 if ref in known and known[ref].scalar("type") != "experiment":
                     report.add(f"{loc}: tested_by {ref} is not an experiment source")
+            for ref in sorted(set(note.items("related"))):
+                if re.fullmatch(r"F[0-9]{4,}", ref) and (ref not in known or known[ref].kind != "finding"):
+                    report.add(f"{loc}: unknown related finding {ref}")
             if note.id and (note.id == note.scalar("superseded_by") or note.id in note.items("contradicts")):
                 report.add(f"{loc}: {note.kind} links to itself")
             when = note.scalar("date")
@@ -749,6 +779,15 @@ class KB:
                         f"{one_line(note.title, 260)} ({note.scalar('status')}, {note.scalar('date')})")
         if not findings:
             rows.append("None yet.")
+        by_id = {n.id: n for n in findings if n.id}
+        graph = []
+        for ident, note in sorted(by_id.items()):
+            targets = sorted((set(note.items("related")) & by_id.keys()) - {ident})
+            if targets:
+                links = ", ".join(f"[{ref}](findings/{by_id[ref].path.name})" for ref in targets)
+                graph.append(f"- [{ident}](findings/{note.path.name}) → {links}")
+        if graph:
+            rows.extend(["", "## Related findings", "", *graph])
         path = self.kb / "INDEX.md"
         self.atomic_write(path, "\n".join(rows) + "\n")
         return path
@@ -945,6 +984,9 @@ def parser():
     search.add_argument("--area")
     search.add_argument("--type", choices=(*FOLDERS, "legacy"))
     search.add_argument("--limit", type=positive, default=10)
+    related = commands.add_parser("related", help="list direct neighbours of selected findings")
+    related.add_argument("ids", nargs="+")
+    related.add_argument("--limit", type=positive, default=12)
     ctx = commands.add_parser("context", help="print what a worker needs before starting")
     ctx.add_argument("--area", action="append", required=True, help="repeat for multiple areas")
     ctx.add_argument("--task", default="", help="words used to rank findings")
@@ -964,6 +1006,7 @@ def parser():
     finding.add_argument("--contradicts", type=csv_items)
     finding.add_argument("--superseded-by")
     finding.add_argument("--tested-by", type=csv_items)
+    finding.add_argument("--related", type=csv_items)
     finding.add_argument("--body-file", type=Path)
     source = kinds.add_parser("source", help="record a source or an experiment")
     source.add_argument("--type", required=True, choices=SOURCE_TYPES)
@@ -989,6 +1032,11 @@ def parser():
     commands.add_parser("index", help="regenerate kb/INDEX.md")
     digest = commands.add_parser("digest", help="list findings new or changed since the last mark")
     digest.add_argument("--mark-read", action="store_true", help="mark this snapshot read")
+    sleep = commands.add_parser("sleep", help="start a detached consolidation for changed notes")
+    sleep.add_argument("--pool", choices=("auto", "codex", "zen"), default="auto")
+    receipt = commands.add_parser("sleep-record", help="record completion from the active sleep worker")
+    receipt.add_argument("run_id")
+    receipt.add_argument("--edited", nargs="+", default=[])
     return ap
 
 
@@ -1007,6 +1055,24 @@ def main(argv=None):
                     print(f"  {excerpt}")
         elif args.command == "context":
             sys.stdout.write(kb.context(args.area, args.task, args.budget_kb))
+        elif args.command == "related":
+            neighbours = kb.related(args.ids, args.limit)
+            for note, seeds in neighbours:
+                print(f"{note.id} {kb.path(note.path)} ({note.scalar('status')}, linked to {', '.join(seeds)})"
+                      f" — {one_line(note.title, 220)}")
+            if not neighbours:
+                print("No related findings.")
+        elif args.command in {"sleep", "sleep-record"}:
+            import kb_sleep
+
+            if args.command == "sleep":
+                import worker
+
+                print(kb_sleep.launch(kb.root, kb.state, worker._config().get("kb_sleep") or {},
+                                      force=True, pool=args.pool))
+            else:
+                kb_sleep.record(kb.root, kb.state, args.run_id, args.edited)
+                print("KB sleep receipt recorded. The worker must still finish successfully.")
         elif args.command == "critical":
             areas = set(args.area)
             for note in kb.notes("finding"):
@@ -1044,7 +1110,8 @@ def main(argv=None):
                 fields.update(status="superseded" if args.superseded_by else "open", date=date.today().isoformat())
                 if args.critical:
                     fields["critical"] = "true"
-                fields.update({k: getattr(args, k) for k in ("importance", "contradicts", "superseded_by", "tested_by")
+                fields.update({k: getattr(args, k) for k in
+                               ("importance", "contradicts", "superseded_by", "tested_by", "related")
                                if getattr(args, k) is not None})
             else:
                 fields = {k: getattr(args, k) for k in ("type", "title", "url", "creator", "date_published",

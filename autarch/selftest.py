@@ -26,7 +26,7 @@ import tempfile
 import textwrap
 import time
 import traceback
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -2828,6 +2828,184 @@ def check_kb(tmp: Path) -> None:
     assert "2 duplicate source pairs" in report.summary() and "1 likely duplicate finding pairs" in report.summary()
     assert not any("unknown area reddit-forums" in row for row in report.warnings), report.warnings
 
+    first_id, second_id, third_id = (p.name.split("-")[0] for p in (first, second, a))
+    first.write_text(kb.format_note(dict(fields, id=first_id, claim="Voice starts before the first cut",
+                                        related=[second_id]), ""), encoding="utf-8")
+    second.write_text(kb.format_note(dict(fields, id=second_id, claim="Place captions low",
+                                         related=[third_id]), ""), encoding="utf-8")
+    assert [(n.id, seeds) for n, seeds in store.related([first_id])] == [(second_id, [first_id])]
+    assert {n.id for n, _ in store.related([second_id])} == {first_id, third_id}
+    assert "unknown related" not in "\n".join(store.lint().warnings)
+    graph = store.index().read_text(encoding="utf-8").partition("## Related findings")[2]
+    assert all(f"[{p.name.split('-')[0]}](findings/{p.name})" in graph for p in (first, second, a))
+    first.write_text(kb.format_note(dict(fields, id=first_id, claim="Voice starts before the first cut",
+                                        related=[first_id, second_id, second_id, "F9999", source_id]), ""),
+                     encoding="utf-8")
+    second.write_text(kb.format_note(dict(fields, id=second_id, claim="Place captions low",
+                                         related=third_id), ""), encoding="utf-8")
+    warnings = "\n".join(store.lint().warnings)
+    assert all(text in warnings for text in ("related links to itself", "duplicate related id",
+                                             "unknown related finding F9999", "invalid related list"))
+
+
+def check_kb_sleep(tmp: Path) -> None:
+    """Exercise runner dispatch, the detached request and the completion lease without a live pool."""
+    from argparse import Namespace
+    import kb_sleep
+    import run
+    import worker
+
+    root = tmp / "kb-sleep-test"
+    state = root / "autarch" / "state"
+    results = state / "workers" / "runs"
+    marker = state / "kb-sleep.json"
+    slot = state / "kb-sleep-active.json"
+    root.mkdir()
+    head = "a" * 40
+    at = datetime.now(timezone.utc)
+
+    def write(name, body):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    git = kb_sleep.git
+    git(root, "init", "-q")
+    note = "kb/findings/F0001-test.md"
+    pack = "kb/packs/uncommitted.md"
+    report = "docs/research/changed in Git.md"
+    venture = "ventures/example/late-note.md"
+    write(".gitignore", "/autarch/state/\n")
+    write(note, "staged note")
+    write(report, "committed change")
+    git(root, "add", "--", note, report)
+    write(note, "working data")
+    write(pack, "untracked pack")
+    write("autarch/state/tmp/ignored.md", "scratch")
+    write("kb/INDEX.md", "generated index")
+    write("ventures/example/render.mp4", "not a note")
+
+    def fixture_git(path, *args):
+        if args[0] in {"rev-parse", "log"}:
+            return head.encode()
+        if args[0] == "diff":
+            return f"{note}\0{report}\0".encode()
+        return git(path, *args)
+
+    R = object.__new__(run.Runner)
+    R.principal = Mock(auth="plan")
+    R.rt = {"turn": 0, "generation": 1}
+    R.stop_sent, R.ctx_tokens, R.bg_tasks = False, 0, []
+    R.bg_nudged, R.short_turns, R.sleep_handoff_sent = False, 0, False
+    R.save = R.post_report = R.start_principal = R.record_good = Mock()
+    R.feed = Mock()
+
+    def end(action):
+        R.on_result({"result": f"Done.\nNEXT: {action}", "num_turns": 5})
+
+    with ExitStack() as stack:
+        for mock in (patch.multiple(run, ROOT=root, STATE=state, STOP=root / "STOP",
+                                    RESTART=state / "restart.request", log=Mock()),
+                     patch.dict(run.CFG, {"kb_sleep": {"interval_hours": 24}}),
+                     patch.object(kb_sleep, "git", side_effect=fixture_git),
+                     patch.multiple(worker, ROOT=root, STATE=state, WRAPUP=state / "wrapup",
+                                    WORKERS=state / "workers", RESULTS=results),
+                     patch.object(worker.nowindow, "install"),
+                     patch.object(worker.WorkerRun, "await_guard", return_value=None)):
+            stack.enter_context(mock)
+        clock = stack.enter_context(patch.object(run, "now", return_value=at))
+        notify = stack.enter_context(patch.object(run, "notify"))
+        spawn = stack.enter_context(patch.object(worker, "spawn_detached", return_value=os.getpid()))
+        perform = stack.enter_context(patch.object(worker, "perform"))
+        continuation = stack.enter_context(patch.object(worker, "continue_after_handoff"))
+        post = stack.enter_context(patch.object(worker.discord, "new_thread"))
+        end("handoff")
+        spawn.assert_called_once()
+        run_id = spawn.call_args.args[0][-1]
+        assert spawn.call_args.args[0][-2] == "--_run" and worker.request_path(run_id).is_file()
+        assert R.start_principal.call_args.kwargs == {"fresh": True}
+        assert not marker.exists() and not (results / f"{run_id}.json").exists()
+        assert kb_sleep.read(state / "kb-sleep-bootstrap.json") == (at - timedelta(hours=24)).isoformat()
+        assert all(c.args[0] == "log" for c in notify.call_args_list)
+        plan, delta, receipt = kb_sleep.artifacts(state, run_id)
+        assert set(kb_sleep.read(plan)["files"]) == {note, pack, report}
+        assert all(name in delta.read_text(encoding="utf-8") for name in (note, pack, report))
+        end("handoff")
+        spawn.assert_called_once()  # reservation covers the time before registration/claim
+
+        def completed(a, brief, run_handle):
+            assert a.kb_sleep and a.sleep_fallback and a.effort == "medium" and "kb/SLEEP-BRIEF.md" in brief
+            assert "already active" in kb_sleep.launch(root, state, {}, force=True)  # live lease
+            write(note, "sleep's own edit")
+            write(venture, "arrived after snapshot")
+            write(kb_sleep.read(plan)["journal"], f"## KB sleep\nMerged notes.\n<!-- kb-sleep:{run_id} -->\n")
+            with patch.dict(os.environ, {worker.RUN_ID_ENV: run_id}):
+                kb_sleep.record(root, state, run_id, [note])
+            return 0
+
+        perform.side_effect = completed
+        assert worker.run_detached(run_id) == 0
+        saved = kb_sleep.read(marker)
+        assert saved["commit"] == head and saved["scanned_at"] == at.isoformat() and saved["finished_at"]
+        assert saved["files"][note] == kb_sleep.signature(root, note) and venture not in saved["files"]
+        assert not any(p.exists() for p in (plan, delta, receipt, slot, worker.request_path(run_id)))
+        post.assert_not_called()
+        continuation.assert_not_called()
+
+        end("sleep 45m")
+        spawn.assert_called_once()  # fresh checkpoint, even with a new note
+        clock.return_value = at + timedelta(hours=25)
+        end("sleep 45m")
+        assert spawn.call_count == 2
+        late_id = spawn.call_args.args[0][-1]
+        late_plan, late_delta, _ = kb_sleep.artifacts(state, late_id)
+        assert late_delta.read_text(encoding="utf-8").splitlines()[-1] == f'- Review "{venture}"'
+
+        def partial(a, brief, run_handle):
+            write(kb_sleep.read(late_plan)["journal"], f"<!-- kb-sleep:{late_id} -->\n")
+            with patch.dict(os.environ, {worker.RUN_ID_ENV: late_id}):
+                kb_sleep.record(root, state, late_id, [])
+            print("HANDOFF NOTE\nPartial pass; notes remain.")
+            return 0
+
+        perform.side_effect = partial
+        assert worker.run_detached(late_id) == 4 and kb_sleep.read(marker) == saved and not slot.exists()
+        continuation.assert_not_called()
+        (root / venture).unlink()
+        end("handoff")
+        assert spawn.call_count == 2  # no differences after reverting the late write
+        assert "no note changes" in kb_sleep.launch(root, state, {}, force=True)
+        (root / note).unlink()
+        with patch.object(worker, "spawn_detached", side_effect=RuntimeError("fake spawn failure")):
+            try:
+                kb_sleep.launch(root, state, {}, force=True)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("deleted tracked note did not reach dispatch")
+        assert not slot.exists() and not list((state / "tmp").glob("kb-sleep-*"))
+        assert kb_sleep.read(marker) == saved
+
+    fake_args = Namespace(kb_sleep=True, sleep_fallback=True, zen=False, free=False, gemini=False)
+    with (patch.object(worker, "codex_live_usage", return_value=None),
+          patch.object(worker, "read_usage", return_value={}),
+          patch.object(worker, "run_zen", return_value=0) as zen, redirect_stdout(io.StringIO())):
+        run_handle = Mock(librarian=False, record={})
+        assert worker.perform_pool(fake_args, "Delta", run_handle) == 0
+        zen.assert_called_once_with(fake_args, "Delta", run_handle)
+        assert run_handle.record["pool"] == "zen"
+        fake_args.sleep_fallback = False
+        assert worker.perform_pool(fake_args, "Delta", run_handle) == 4
+        zen.assert_called_once()
+        fake_args.sleep_fallback = True
+        reading = {"used_percent": 5, "weekly_used_percent": 100, "at": at.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        with (patch.object(worker, "codex_live_usage", return_value=reading) as check,
+              patch.object(worker, "codex_stop_at_used", return_value=100)):
+            assert worker.perform_pool(fake_args, "Delta", run_handle) == 0
+            check.assert_called_once_with(run=run_handle)
+        assert zen.call_count == 2
+
 
 def check_ytlock(tmp: Path) -> None:
     import ytlock
@@ -3073,7 +3251,7 @@ def check_librarian(tmp: Path) -> None:
             stage, main = calls
             assert stage[0].effort == "low" and stage[0].zen and stage[0].model == base.model
             assert stage[2] and brief in stage[3] and f"kb/packs/{run_id}.md" in stage[3]
-            assert all(f"kb.py {command}" in stage[3] for command in ("search", "context", "critical"))
+            assert all(f"kb.py {command}" in stage[3] for command in ("search", "context", "critical", "related"))
             assert "Critical findings checked and not relevant:" in stage[3]
             assert not main[2] and main[0].effort == "high"
             assert "WHAT AUTARCH ALREADY KNOWS (follow it)" in main[3] and pack.strip() in main[3], run.librarian_note
@@ -3564,6 +3742,7 @@ def main() -> int:
             check_tell_parser(tmp)
             check_tell_attachments(tmp)
             check_kb(tmp)
+            check_kb_sleep(tmp)
             check_ytlock(tmp)
             check_archive(tmp)
             check_muse(tmp)
