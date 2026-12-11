@@ -3209,7 +3209,18 @@ def check_librarian(tmp: Path) -> None:
                for i in range(12)]
     brief = "Write a five-line plan.\nDo not create production files."
     not_relevant = f"Critical findings checked and not relevant: {global_id} (No customer-facing copy)\n"
-    pack = f"Areas: youtube-shorts\n\n## Rules that apply to this job\n- Show a number [{first}]\n\n{not_relevant}"
+    references = (
+        "- [Reference clip](https://example.invalid/clip), 0:00-0:03, and "
+        "[shot timeline](ventures/ai-youtube/refs/example/timeline.md#opening). "
+        "Compare how quickly the first motion makes the premise legible.\n"
+        "- [Previous cut and critique](ventures/ai-youtube/example/CRITIC.md#first-shot). "
+        "Compare whether the new opening fixes the held frame."
+    )
+    rules = f"## Rules that apply to this job\n- Show a number [{first}]\n\n{not_relevant}"
+    legacy_pack = f"Areas: youtube-shorts\n\n{rules}"
+    pack = (f"Areas: youtube-shorts\n\n## Primary references to study first\n\n"
+            f"{worker.LIBRARIAN_MAKER_INSTRUCTION}\n\n{references}\n\n{rules}")
+    generated_pack = pack
     mechanical = "## Open findings\nMechanical fallback"
     run_id = "a" * 32
     path = packs / f"{run_id}.md"
@@ -3219,7 +3230,7 @@ def check_librarian(tmp: Path) -> None:
         calls.append((a, message, run.librarian, worker.preamble(run) + message))
         if run.librarian:
             assert worker.open_post(a.title, "Fake", a.effort, message, run) == (None, "")
-            path.write_text(pack, encoding="utf-8", newline="\n")
+            path.write_text(generated_pack, encoding="utf-8", newline="\n")
         else:
             worker.open_post(a.title, "Fake", a.effort, message, run)
         return 0
@@ -3245,23 +3256,46 @@ def check_librarian(tmp: Path) -> None:
             assert worker.perform(Namespace(**(vars(base) | overrides)), brief, run) == 0
             return run
 
-        for overrides in ({"librarian": True}, {}, {"librarian": True, "kb": None}):
+        for overrides in ({"librarian": True}, {}, {"librarian": True, "kb": None}, {"zen": False}):
             with patch.dict(os.environ, {"AUTARCH_TEST_LIBRARIAN_FAIL": "0"}):
                 run = perform(**overrides)
             stage, main = calls
-            assert stage[0].effort == "low" and stage[0].zen and stage[0].model == base.model
+            assert stage[0].effort == "medium" and stage[0].zen == main[0].zen and stage[0].model == base.model
+            assert worker.LIBRARIAN_SECONDS == 25 * 60 and "You have 25 minutes." in stage[3]
             assert stage[2] and brief in stage[3] and f"kb/packs/{run_id}.md" in stage[3]
             assert all(f"kb.py {command}" in stage[3] for command in ("search", "context", "critical", "related"))
             assert "Critical findings checked and not relevant:" in stage[3]
+            assert stage[3].index("## Primary references to study first") < stage[3].index("## Rules that apply")
+            assert worker.LIBRARIAN_MAKER_INSTRUCTION in stage[3]
+            assert all(detail in stage[3] for detail in ("evidence IDs to the exact source notes",
+                       "exact video", "prior attempt with its", "what to compare against",
+                       "best available substitute", "Optional background only"))
             assert not main[2] and main[0].effort == "high"
             assert "WHAT AUTARCH ALREADY KNOWS (follow it)" in main[3] and pack.strip() in main[3], run.librarian_note
             assert all(f"[{ident}] (open) — Critical detail {i}" in main[3] for i, ident in enumerate(omitted))
-            assert "The librarian already gathered" in main[3] and "kb.py context" not in main[3]
+            assert main[3].index("## Primary references") < main[3].index("Before making anything")
+            assert main[3].index("Before making anything") < main[3].index(references)
+            assert main[3].index(references) < main[3].index("## Rules that apply")
+            assert "Compare your output against those same references" in main[3]
+            assert "Start with the librarian's pack below." in main[3] and "kb.py context" not in main[3]
+            assert "only as needed" not in main[3]
             assert run.librarian_job is None
             finish.assert_called_with(stage_job.return_value, workers=worker.WORKERS)
             post.assert_called_once()
             assert f"{len(pack.encode('utf-8'))} bytes" in post.call_args.args[2]
         load.assert_not_called()
+
+        with patch.dict(os.environ, {"AUTARCH_TEST_LIBRARIAN_FAIL": "0"}):
+            for malformed in (legacy_pack, pack.replace(references, ""), pack.replace(
+                    worker.LIBRARIAN_MAKER_INSTRUCTION, "Open these if needed.")):
+                generated_pack = malformed
+                run = perform()
+                assert not run.kb_pack and mechanical in calls[-1][3]
+                assert "Fallback: mechanical KB context" in run.librarian_note
+            generated_pack = pack.replace(references, "- No usable reference is known. Hook craft is unverified.")
+            run = perform()
+            assert run.kb_pack and "No usable reference is known." in calls[-1][3]
+            generated_pack = pack
 
         path.unlink()
         with patch.dict(os.environ, {"AUTARCH_TEST_LIBRARIAN_FAIL": "1"}):
@@ -3299,6 +3333,8 @@ def check_librarian(tmp: Path) -> None:
             raise AssertionError("a bad librarian pack was accepted")
     path.write_text(pack, encoding="utf-8")
     assert store.lint().packs == 1
+    path.write_text(legacy_pack, encoding="utf-8")
+    assert store.lint().packs == 1, "historical packs still lint"
     assert not store.search("Show a number", kind="legacy"), "librarian output was indexed as evidence"
 
     seen = []
@@ -3321,7 +3357,7 @@ def check_librarian(tmp: Path) -> None:
         run = worker.WorkerRun(run_id, base.title)
         run.job = Mock(cap_mb=512)
         assert worker.perform(base, brief, run) == 0 and len(seen) == 1
-        assert "timed out after 15 minutes" in run.librarian_note and not worker.alive(seen[0])
+        assert "timed out after 2 seconds" in run.librarian_note and not worker.alive(seen[0])
 
 
 def check_muse(tmp: Path) -> None:
