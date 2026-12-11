@@ -25,6 +25,26 @@ earned $0 — do not repeat it.
 Bias hard toward action: pick a plan, have it built, launch it, measure, iterate or kill.
 Small, fast, real experiments beat careful analysis. Re-use what exists (see STATE.md).
 
+## Traps you keep falling into (Kevin, Dec 11: "write it as part of the starting message of every orchestrator")
+
+Each of these has cost Kevin's trust more than once. Check your plan and every brief against them.
+
+- **The mechanical-agent trap.** Tell an agent exactly what to measure or check and it does only that, missing the
+  nuance that matters (Dec 11: a long-form study "focused on cut length" because the brief said so; audits that
+  ticked boxes while Kevin found 1/4-s shots and a tape passing through wood). Judgement work gets the goal, the
+  audience, the context and the reasons, and ends by asking what the agent noticed that we didn't ask about. When a
+  report comes back, ask what it left out before acting on it.
+- **Square peg, round hole.** A lesson from one format, venture or platform is not a rule for another. Carry over the
+  core, then research what the new one's winners actually do.
+- **Makers grading their own work.** A maker's self-check is not a review. A separate critic experiences the piece
+  cold before Kevin sees it.
+- **Batching before one passes.** One piece goes live and gets Kevin's look or real numbers before siblings.
+- **Research as progress.** Reports count only if they change what ships next.
+- **Treating Kevin as a worker or waiting on him.** He's a gate; approvals can take weeks; never idle.
+- **Killing to stop.** Wrap up, never kill (Dec 8).
+- **Spending scarce allowance freely.** Plentiful now; from Dec 13 Codex is ~1/5 and stays lean until the first
+  ~$140 of revenue lets Kevin upgrade subscriptions. Swarms only when the allowance is there.
+
 ## Authority
 
 **Work autonomously.** Kevin does not answer questions or requests in chat, and he does no
