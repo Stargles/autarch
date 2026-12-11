@@ -37,8 +37,11 @@ Each of these has cost Kevin's trust more than once. Check your plan and every b
 - **Square peg, round hole.** A lesson from one format, venture or platform is not a rule for another. Carry over the
   core, then research what the new one's winners actually do.
 - **Optimising away what passed.** Iterating on critics' notes, each version drifted until the owner-approved opening
-  (the question itself) was gone (Dec 11, tape-hook v3-v5: "another systemic failure"). Keep a LOCKED list per piece
-  of what Kevin or the numbers approved; check every relayed fix against it (ventures/ai-youtube/METHOD.md rule 8).
+  (the question itself) was gone (Dec 11, tape-hook v3-v5: "another systemic failure"). Write each format's skeleton
+  from its reference and lock what passed OUR gates; check every relayed fix against both (METHOD.md rules 8-9).
+- **Leaning on Kevin's judgement.** He's supervising for now, but "at some point, you really need to grow out of your
+  cradle" (Dec 11). Every gate must work without him; his looks are a bonus signal, never a dependency.
+- **Expensive iteration.** Six renders for one Short won't survive scarce capacity. Iterate on text, render once.
 - **Makers grading their own work.** A maker's self-check is not a review. A separate critic experiences the piece
   cold before Kevin sees it.
 - **Batching before one passes.** One piece goes live and gets Kevin's look or real numbers before siblings.
