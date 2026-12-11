@@ -159,8 +159,9 @@ def browser_handoffs(approvals: dict[str, dict], *, now: float | None = None,
     return records
 
 
-def owner_target_ids() -> set[str]:
-    return {row["target_id"] for _, row in browser_handoffs(browser_approvals()) if "target_id" in row}
+def owner_target_ids(*, state: Path | None = None) -> set[str]:
+    approvals = browser_approvals(state=state)
+    return {row["target_id"] for _, row in browser_handoffs(approvals, state=state) if "target_id" in row}
 
 
 def hold_handoff(path: Path, request: dict, target_id: str) -> None:

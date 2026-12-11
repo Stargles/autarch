@@ -2711,6 +2711,10 @@ def check_browser_handoffs(tmp: Path) -> None:
         browser.main()
         assert aid in output.getvalue() and url not in output.getvalue()
         path, = queue.glob("*.json")
+        edge_pid = 123
+        edge_rows = json.dumps([{"ProcessId": edge_pid, "CommandLine": f'msedge.exe --user-data-dir="{browser.PROFILE}"'}])
+        with patch.object(health, "capture", return_value=edge_rows):
+            assert list(health.leftover_autarch_edge_pids(state)) == [edge_pid], "a queued request is not a hold"
         request = json.loads(path.read_text(encoding="utf-8"))
         assert request["url"] == url and request["task_id"] == aid and isinstance(request["at"], float)
         stamp = request["at"]
@@ -2762,6 +2766,10 @@ def check_browser_handoffs(tmp: Path) -> None:
         open_tab.assert_called_once()
         assert not health.browser_handoff_warnings(state, stamp + 900)
 
+        with patch.object(health, "capture", return_value=edge_rows) as snapshot:
+            assert not list(health.leftover_autarch_edge_pids(state)), "owner-held Edge is legitimate"
+            snapshot.assert_not_called()
+
         # Don't close a redirected owner tab, even if it's the oldest.
         with (patch.object(browser, "tabs", return_value=pages),
               patch.object(browser.urllib.request, "urlopen", return_value=nullcontext(Mock())) as cdp,
@@ -2789,9 +2797,44 @@ def check_browser_handoffs(tmp: Path) -> None:
             assert browser.browser_handoffs(browser.browser_approvals(), now=record["at"] + browser.HANDOFF_TTL)
             assert tell.decide([aid, "done"]) == 0
             assert not browser.owner_target_ids()
+            with patch.object(health, "capture", return_value=edge_rows):
+                assert list(health.leftover_autarch_edge_pids(state)) == [edge_pid], "closed holds do not hide Edge"
             assert not health.browser_handoff_warnings(state, stamp + 900)
             assert run.tidy_browser() == 7
             assert run.process_browser_handoffs(deferrals) and not list(queue.iterdir())
+
+
+def check_housekeeping_owner_hold(tmp: Path) -> None:
+    import housekeeping
+    import run
+    import worker
+
+    browser = run._browser_helper()
+    state = tmp / "housekeeping-owner"
+    queue = state / browser.HANDOFF_DIR
+    queue.mkdir(parents=True)
+    now = time.time()
+    held, blank, other = ("1" * 32, "2" * 32, "3" * 32)
+    pages = [{"id": target, "type": "page", "url": url} for target, url in (
+        (blank, "about:blank"), (other, "https://example.invalid"), (held, "https://redirected.example.invalid")
+    )]
+    hold = queue / "hold.json"
+    hold.write_text(json.dumps({"task_id": "A20261210-210500", "at": now, "target_id": held}), encoding="utf-8")
+    response = Mock()
+    response.read.return_value = json.dumps(pages)
+    def open_cdp(url, *, timeout):
+        return nullcontext(response) if url.endswith("/json/list") else response
+
+    with (patch.object(housekeeping, "STATE", state), patch.object(worker, "active_workers", return_value=[]),
+          patch.object(browser.urllib.request, "urlopen", side_effect=open_cdp) as cdp):
+        assert housekeeping.tidy_browser(log=Mock(), notify=Mock(), now=now) == 1
+        assert [call.args[0] for call in cdp.call_args_list] == [
+            f"{browser.CDP}/json/list", f"{browser.CDP}/json/close/{other}",
+        ]
+        hold.unlink()
+        cdp.reset_mock()
+        assert housekeeping.tidy_browser(log=Mock(), notify=Mock(), now=now) == 2
+        assert cdp.call_args.args[0] == f"{browser.CDP}/json/close/{held}"
 
 
 def check_open_owner_tab(tmp: Path) -> None:
@@ -4166,6 +4209,7 @@ def main() -> int:
                 check_scheduler(tmp)
             check_browser_slots(tmp)
             check_browser_handoffs(tmp)
+            check_housekeeping_owner_hold(tmp)
             check_open_owner_tab(tmp)
             check_public_sync(tmp)
             check_windowless_guard(tmp)

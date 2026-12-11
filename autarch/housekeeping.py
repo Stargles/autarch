@@ -241,8 +241,8 @@ def _not_running(e: BaseException) -> bool:
 
 def tidy_browser(log=None, notify=None, now: float | None = None) -> int:
     """Close leftover tabs in Autarch's browser. Skipped while a worker is running (it may be
-    using them). Pending task approvals spare only the tabs they name via keep_urls (see
-    pages_to_close). Never silent: every skip is logged, a skip lasting over 1 hour and an
+    using them). Owner-held targets and tabs protected by pending task approvals are spared
+    (see pages_to_close). Every skip is logged, a skip lasting over 1 hour and an
     unusual number of open pages each post one line to #executive-chat (at most once per 6 hours
     per kind). `log(str)` and `notify(str)` default to print and a Discord post.
     Returns the number of tabs closed."""
@@ -292,7 +292,15 @@ def tidy_browser(log=None, notify=None, now: float | None = None) -> int:
                 f"and names no tab to keep (use tell.py approval --keep-url)")
     else:
         st["skip_since"] = 0
+        browser_path = str(ROOT / "ops" / "browser")
+        if browser_path not in sys.path:
+            sys.path.insert(0, browser_path)
+        from autarch_browser import owner_target_ids
+
+        held = owner_target_ids(state=STATE)
         for t in pages_to_close(pages, approvals, now):
+            if t["id"] in held:
+                continue
             try:
                 urllib.request.urlopen(f"{CDP}/json/close/{t['id']}", timeout=3).read()
                 closed += 1

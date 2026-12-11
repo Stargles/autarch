@@ -315,9 +315,14 @@ EDGE_PROFILE_ARG = re.compile(
     r'(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir=(?:"([^"]+)"|([^\s"]+)))(?=\s|$)', re.I)
 
 
-def autarch_edge_pids():
-    sys.path.insert(0, str(HERE.parent / "ops" / "browser"))
-    from autarch_browser import PROFILE
+def leftover_autarch_edge_pids(state):
+    browser_path = str(HERE.parent / "ops" / "browser")
+    if browser_path not in sys.path:
+        sys.path.insert(0, browser_path)
+    from autarch_browser import PROFILE, owner_target_ids
+
+    if owner_target_ids(state=state):
+        return
 
     script = ('Get-CimInstance Win32_Process -Filter "Name=\'msedge.exe\'" -ErrorAction Stop | '
               "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress")
@@ -639,7 +644,7 @@ def main(argv=None, state=STATE):
                 add(4, f"Leftover {name} PID {pid} with no live worker")
             if "msedge.exe" in pids.values():
                 try:
-                    for pid in autarch_edge_pids():
+                    for pid in leftover_autarch_edge_pids(state):
                         add(4, f"Leftover Autarch-profile msedge.exe PID {pid} with no live worker")
                 except (OSError, ValueError, subprocess.SubprocessError):
                     add(3, "Could not check for leftover Autarch Edge processes")
