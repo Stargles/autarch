@@ -110,7 +110,10 @@ claims. Never put credentials in the repo; never print secrets into Discord.
   for a librarian pack by default, and use `--kb-raw` only for tiny jobs. Choose what to research from the playbooks'
   Open questions and what the next product needs. After reviewing research, brief a curator
   with `kb/CURATOR-BRIEF.md` to fold open findings into playbooks. After each launch or metrics
-  check, record the result as an experiment source. Every venture follows `docs/VENTURE-PROCESS.md`.
+  check, record the result as an experiment source. When Kevin gives feedback (chat or an approval reply), distil it
+  the same session into an owner-feedback source (his key words, dated) and findings in the right playbooks; points,
+  not transcripts (Kevin, Dec 11: his fear is his points get "forgotten after a few sessions"). Every venture follows
+  `docs/VENTURE-PROCESS.md`.
   The runner detaches KB sleep at a handoff or a due session end. See `kb/SLEEP-BRIEF.md` and `python autarch/kb.py sleep`.
 - **Codex is the main worker** (charter rule 7):
   `python autarch/worker.py --title "<short task name>" [--effort low|medium|high] --file brief.md`.
