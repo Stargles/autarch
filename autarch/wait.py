@@ -11,6 +11,7 @@ Returns as soon as any of these happens, and says which:
   - the time ran out.
 Use this instead of Start-Sleep: messages and worker results only reach you between tool
 calls, so a long sleep leaves Kevin unanswered for its whole length.
+The first wait with no saved checkpoint looks back one hour for worker results.
 """
 from __future__ import annotations
 
@@ -24,10 +25,14 @@ import msg
 import scheduler
 from remind import utc_now, wait_notice
 from state_io import atomic_write
-from worker import active_workers
+from worker import RESULTS, active_workers
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "autarch" / "state"
+RESULTS_SUBDIR = RESULTS.relative_to(STATE)
+# There is no record of earlier looks before the first run of this version.
+# Recover recent finishes without replaying the entire historical archive.
+FIRST_WAIT_LOOKBACK = 3600
 
 
 def inbox_size() -> int:
@@ -42,6 +47,44 @@ def workers() -> dict[str, dict] | None:
         return {w["registry"]: w for w in active_workers(STATE / "workers", strict=True)}
     except (OSError, ValueError, TypeError, KeyError):
         return None  # an unreadable snapshot is not a worker completion
+
+
+def report_finished() -> bool:
+    path = STATE / "worker-notices.json"
+    results = STATE / RESULTS_SUBDIR
+    with scheduler.locked(STATE):
+        try:
+            seen = set(json.loads(path.read_text(encoding="utf-8")))
+            first_wait = False
+        except FileNotFoundError:
+            seen = set()
+            first_wait = True
+        cutoff = time.time() - FIRST_WAIT_LOOKBACK
+        pending = []
+        for result in results.glob("*.json"):
+            run_id = result.stem
+            if run_id in seen:
+                continue
+            try:
+                if first_wait and result.stat().st_mtime < cutoff:
+                    seen.add(run_id)
+                    continue
+                row = json.loads(result.read_text(encoding="utf-8"))
+                title = " ".join(row["title"].split())
+                ok = row["ok"]
+                if not isinstance(ok, bool):
+                    continue
+                pending.append((float(row["finished"]), run_id, title, ok))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                continue  # don't mark unreadable results as seen
+        if pending:
+            lines = [f"{'ok' if ok else 'failed'} | {title} | {run_id}"
+                     for _, run_id, title, ok in sorted(pending)]
+            print("Workers finished:\n" + "\n".join(lines), flush=True)
+            seen.update(run_id for _, run_id, _, _ in pending)
+        if pending or first_wait:
+            atomic_write(path, json.dumps(sorted(seen)), STATE / "tmp")
+    return bool(pending)
 
 
 def overdue_ids(snapshot):
@@ -87,7 +130,7 @@ def main() -> int:
         print(__doc__)
         return 2
     end = time.time() + minutes * 60
-    size, running = inbox_size(), workers()
+    size = inbox_size()
     while True:
         if (ROOT / "STOP").exists():
             print("STOP is set: checkpoint and stop.")
@@ -105,16 +148,13 @@ def main() -> int:
         if (text := reminder_due(started)) is not None:
             print(f"Reminder due: {text}")
             return 0
+        if report_finished():
+            return 0
         current = workers()
         if current is not None:
-            done = set(running) - set(current) if running is not None else set()
-            if done:
-                print(f"{len(done)} worker(s) finished: read the background task output or run worker.py --results.")
-                return 0
             if notice := overdue_notice(current):
                 print(notice)
                 return 0
-            running = current
         remaining = end - time.time()
         if remaining <= 0:
             break
@@ -126,4 +166,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())

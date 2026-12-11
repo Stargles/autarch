@@ -2407,6 +2407,46 @@ sys.exit(rc)
     assert "ADMIT run light step (heavy)" in events and "NESTED run light step" not in events, events
 
 
+def check_wait_results(tmp: Path) -> None:
+    import wait
+
+    state = tmp / "wait-results"
+    results = state / "workers" / "runs" / "results"
+    results.mkdir(parents=True)
+    now = time.time()
+    older, first, second, later = (c * 32 for c in "abcd")
+
+    def finish(run_id, title, ok, at=now):
+        path = results / f"{run_id}.json"
+        path.write_text(json.dumps({"finished": at, "title": title, "ok": ok,
+                                    "report": "full report stays on disk"}), encoding="utf-8")
+        os.utime(path, (at, at))
+
+    finish(older, "historical", True, now - wait.FIRST_WAIT_LOOKBACK - 60)
+    finish(first, "Research", True)
+    finish(second, "Build", False)
+    with (patch.object(wait, "STATE", state), patch.object(wait, "ROOT", tmp),
+          patch.object(sys, "argv", ["wait.py"]), redirect_stdout(io.StringIO()) as output):
+        with patch.object(wait.time, "sleep") as slept:
+            assert wait.main() == 0
+            slept.assert_not_called()  # both completed before wait started
+        assert output.getvalue().splitlines() == [
+            "Workers finished:", f"ok | Research | {first}", f"failed | Build | {second}",
+        ]
+
+    def finish_during_wait(_):
+        finish(later, "Late result", True, now - 1)
+
+    # A separate invocation uses the disk checkpoint. No repeats, and no timestamp
+    # high-water mark that could miss a result file published late.
+    with (patch.object(wait, "STATE", state), patch.object(wait, "ROOT", tmp),
+          patch.object(sys, "argv", ["wait.py"]), redirect_stdout(io.StringIO()) as output,
+          patch.object(wait.time, "sleep", side_effect=finish_during_wait) as slept):
+        assert wait.main() == 0
+        slept.assert_called_once()
+        assert output.getvalue().splitlines() == ["Workers finished:", f"ok | Late result | {later}"]
+
+
 def check_scheduler(tmp: Path) -> None:
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -2512,15 +2552,6 @@ def check_scheduler(tmp: Path) -> None:
             finally:
                 worker.stop_path(control).unlink(missing_ok=True)
                 run.cleanup()
-
-        # The same UUID changes status in place. Wake only on its eventual disappearance.
-        with (patch.object(wait, "ROOT", tmp), patch.object(wait, "reminder_due", return_value=None),
-              patch.object(wait, "workers", side_effect=[{"a": {"status": "queued", "queued_since": time.time()}},
-                                                         {"a": {"status": "running"}}, {}]),
-              patch.object(time, "sleep") as slept, patch.object(sys, "argv", ["wait.py"]),
-              redirect_stdout(io.StringIO()) as output):
-            assert wait.main() == 0 and "1 worker(s) finished" in output.getvalue()
-            slept.assert_called_once()
 
         with patch.object(time, "time") as clock, patch.object(mg, "log") as log:
             memory.return_value = 1500
@@ -4032,6 +4063,7 @@ def main() -> int:
             check_memguard(tmp)
             check_health_acks(tmp)
             check_nested_memguard(tmp)
+            check_wait_results(tmp)
             with redirect_stdout(io.StringIO()):
                 check_scheduler(tmp)
             check_browser_slots(tmp)
