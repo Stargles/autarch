@@ -2139,6 +2139,91 @@ def check_memguard(tmp: Path) -> None:
     assert found == set(kills), found
 
 
+def check_nested_memguard(tmp: Path) -> None:
+    import memguard as mg
+    import scheduler
+    import worker
+
+    state = tmp / "nested-memguard"
+    (state / "workers").mkdir(parents=True)
+    log = state / "guard.log"
+    cfg = dict(mg.DEFAULTS)
+    # Each fresh Python process must point at the fixture, never at the live guard files.
+    setup = f"""\
+import os, sys
+from pathlib import Path
+sys.path.insert(0, {str(HERE)!r})
+import memguard as mg
+import scheduler
+state = mg.STATE = mg.ROOT = Path({str(state)!r})
+mg.HEAVY_LOCK = state / "heavy.lock"
+mg.LOG = state / "guard.log"
+mg.settings = lambda: {cfg!r}
+mg.available_mb = lambda: 16000
+"""
+
+    def nested_cmd(parent, title, *, reuse, foreign_marker=None):
+        holders = [parent] if reuse else [parent, "run " + title]
+        probe = setup + f"""\
+assert mg.in_heavy_job(), "the command is not inside a heavy Job Object"
+assert sorted(h["title"] for h in mg.HeavyLock.holder().values()) == {sorted(holders)!r}
+assert mg.reserved_mb() == {len(holders) * cfg['heavy_reserve_max_mb']}
+sys.exit(7)
+"""
+        cmd = ["run", "--heavy", "--title", title]
+        if reuse:
+            cmd += ["--cap-mb", "64"]   # valid CLI input, but too small for a new heavy job
+        cmd += ["--", sys.executable, "-B", "-c", probe]
+        check = setup + f"""\
+if {foreign_marker is not None}:
+    os.environ[mg.HEAVY_JOB_ENV] = {foreign_marker!r}
+assert mg.in_heavy_job() == {reuse}
+if {reuse}:
+    def unexpected(*args, **kwargs):
+        raise AssertionError("nested heavy run attempted a fresh admission or Job Object")
+    scheduler.admit_locked = mg.Job = unexpected
+starts = scheduler.read(state)["starts"]
+rc = mg.main({cmd!r})
+assert rc == 7, rc
+if {reuse}:
+    assert scheduler.read(state)["starts"] == starts, "nested run reserved admission headroom"
+else:
+    assert scheduler.read(state)["starts"][-1] not in starts, "light parent skipped admission"
+assert [h["title"] for h in mg.HeavyLock.holder().values()] == [{parent!r}]
+sys.exit(rc)
+"""
+        return [sys.executable, "-B", "-c", check]
+
+    with (patch.object(mg, "STATE", state), patch.object(mg, "ROOT", state),
+          patch.object(mg, "LOG", log), patch.object(mg, "HEAVY_LOCK", state / "heavy.lock"),
+          patch.object(mg, "settings", return_value=cfg), patch.object(mg, "available_mb", return_value=16000),
+          patch.object(worker, "STATE", state), patch.object(worker, "ROOT", state),
+          patch.object(worker, "WORKERS", state / "workers"), patch.object(worker, "WRAPUP", state / "wrapup")):
+        heavy = worker.WorkerRun("a" * 32, "Render parent")
+        light = worker.WorkerRun("b" * 32, "Light parent")
+        try:
+            assert heavy.guard(argparse.Namespace(title="Render parent"), "") is None
+            cmd = nested_cmd("Render parent", "worker step", reuse=True)
+            assert heavy.spawn(cmd, creationflags=NO_WINDOW).wait(30) == 7
+            assert light.guard(argparse.Namespace(title="Light parent"), "") is None and light.lock is None
+            # A copied marker naming a real heavy job is not proof of membership in that job.
+            cmd = nested_cmd("Render parent", "light step", reuse=False, foreign_marker=heavy.job.heavy_job_name)
+            assert light.spawn(cmd, creationflags=NO_WINDOW).wait(30) == 7
+        finally:
+            light.cleanup()
+            heavy.cleanup()
+        assert mg.HeavyLock.holder() == {}
+        cmd = nested_cmd("run standalone parent", "standalone step", reuse=True)
+        assert mg.main(["run", "--heavy", "--title", "standalone parent", "--", *cmd]) == 7
+        assert mg.HeavyLock.holder() == {} and mg.reserved_mb() == 0
+
+    events = log.read_text(encoding="utf-8")
+    for title in ("worker step", "standalone step"):
+        assert f"NESTED run {title} (heavy): reusing the parent job's heavy slot and memory cap" in events, events
+        assert f"ADMIT run {title}" not in events, events
+    assert "ADMIT run light step (heavy)" in events and "NESTED run light step" not in events, events
+
+
 def check_scheduler(tmp: Path) -> None:
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -3085,6 +3170,7 @@ def main() -> int:
             check_handoff_reminders(tmp)
             check_worker_stop(tmp)
             check_memguard(tmp)
+            check_nested_memguard(tmp)
             with redirect_stdout(io.StringIO()):
                 check_scheduler(tmp)
             check_browser_slots(tmp)

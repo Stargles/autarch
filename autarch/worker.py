@@ -38,8 +38,9 @@ paid AI-credit overages forced off) and refuses when 5% or less of its weekly al
 Memory guard (memguard.py, after the Dec 8 freeze): every worker's whole process tree runs in a Windows Job Object
 with a memory cap (light 2 GB; heavy up to 5 GB, lowered to fit), below-normal CPU and low memory priority, and
 kill-on-close; when the worker ends for any reason the job is terminated, checked empty and swept for orphans.
-Workers queue until there is memory above guard.min_free_mb and headroom for the new job; one heavy worker at a time
-(--heavy, or the title/brief mentions render/TTS/ffmpeg/Blender). Cap hits go into the report and guard.log.
+Workers queue until there is memory above guard.min_free_mb and headroom for the new job. Heavy workers
+(--heavy, a memguard marker, or a title mentioning render/TTS/ffmpeg/Blender) also need a guard.max_heavy slot.
+A heavy worker's `memguard.py run --heavy` steps share its slot and cap. Cap hits go into the report and guard.log.
 Browser work queues for guard.max_browser slots (keep this at 1 for the shared Edge profile).
 Pass --browser or include <!-- browser --> in the brief; browser-related words do not count.
 Long tasks: run it with the Bash tool's run_in_background and a description starting

@@ -2,7 +2,7 @@
 
 Dec 8 2026: a budget-stopped worker's background render (TTS + ffmpeg + python) outlived the worker, drove memory
 to 97% and froze Kevin's PC. Since then every worker's process tree, and every command started through
-`memguard.py run`, lives in its own Job Object:
+`memguard.py run`, lives in a Job Object:
   * a hard cap on the committed memory of the whole tree (allocations past it fail; nothing else is touched),
   * below-normal CPU priority and low memory priority, so Windows trims Autarch's pages before Kevin's apps,
   * kill-on-close and no breakaway: when the owner ends for any reason (even a hard kill) Windows ends every
@@ -10,6 +10,7 @@ to 97% and froze Kevin's PC. Since then every worker's process tree, and every c
 Admission keeps guard.min_free_mb free while the owner is present, or guard.min_free_mb_away while away.
 Heavy caps are lowered to fit, never below guard.heavy_min_mb. Up to guard.max_heavy jobs share heavy.lock,
 with admission budgeting for each running heavy job's remaining growth.
+A nested `run --heavy` already in a heavy job shares that job's slot and cap instead of being admitted again.
 Kevin rejected a percentage-based killer (Dec 8, 7:33 PM): nothing here kills anything by system memory percent.
 A running job ends only by its own cap or its own end. Events go to autarch/state/guard.log (health.py reads it).
 
@@ -34,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from ctypes import wintypes as W
 from pathlib import Path
 
@@ -45,6 +47,8 @@ ROOT = HERE.parent
 STATE = HERE / "state"
 LOG = STATE / "guard.log"
 HEAVY_LOCK = STATE / "heavy.lock"
+HEAVY_JOB_ENV = "AUTARCH_HEAVY_JOB"
+HEAVY_JOB_PREFIX = "AutarchHeavy-"
 REFUSED_EXIT = 75
 MB = 1024 * 1024
 DEFAULTS = {"min_free_mb": 2048, "min_free_mb_away": 1024, "owner_idle_minutes": 10,
@@ -61,6 +65,7 @@ BELOW_NORMAL = 0x4000
 LIMIT_PRIORITY_CLASS, LIMIT_JOB_MEMORY, LIMIT_KILL_ON_JOB_CLOSE = 0x20, 0x200, 0x2000
 LIMIT_BREAKAWAY_OK, LIMIT_SILENT_BREAKAWAY_OK = 0x800, 0x1000   # never set: children must not leave the job
 INFO_ACCOUNTING, INFO_PID_LIST, INFO_PORT, INFO_EXTENDED = 1, 3, 7, 9
+JOB_OBJECT_QUERY = 0x4
 MSG_NEW_PROCESS, MSG_JOB_MEMORY_LIMIT = 6, 10
 PROCESS_TERMINATE, PROCESS_SET_INFORMATION, PROCESS_QUERY_LIMITED = 0x1, 0x200, 0x1000
 MEMORY_PRIORITY_LOW, PROCESS_MEMORY_PRIORITY = 2, 0   # winnt.h: VERY_LOW 1, LOW 2, ... NORMAL 5
@@ -145,6 +150,8 @@ if _k32 is not None:
                                        C.POINTER(C.c_void_p), C.POINTER(W.DWORD), dll=_wts)
     WTSFreeMemory = _api("WTSFreeMemory", None, C.c_void_p, dll=_wts)
     CreateJobObjectW = _api("CreateJobObjectW", W.HANDLE, C.c_void_p, W.LPCWSTR)
+    OpenJobObjectW = _api("OpenJobObjectW", W.HANDLE, W.DWORD, W.BOOL, W.LPCWSTR)
+    GetCurrentProcess = _api("GetCurrentProcess", W.HANDLE)
     SetInformationJobObject = _api("SetInformationJobObject", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD)
     QueryInformationJobObject = _api("QueryInformationJobObject", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD,
                                      C.POINTER(W.DWORD))
@@ -573,6 +580,20 @@ def reserved_mb(cfg: dict | None = None, holders: dict[int, dict] | None = None)
 
 # ---------------------------------------------------------------------------------------------------- the job
 
+def in_heavy_job() -> bool:
+    """Check the actual Job Object, not just an environment marker that can escape via WMI."""
+    name = os.environ.get(HEAVY_JOB_ENV, "")
+    if not re.fullmatch(HEAVY_JOB_PREFIX + r"[0-9a-f]{32}", name):
+        return False
+    handle = OpenJobObjectW(JOB_OBJECT_QUERY, False, name)
+    if not handle:
+        return False
+    try:
+        member = W.BOOL()
+        return bool(IsProcessInJob(GetCurrentProcess(), handle, C.byref(member)) and member.value)
+    finally:
+        CloseHandle(handle)
+
 def command_label(image: str, argv: list[str]) -> str:
     """A command line for diagnostics, with all argument values omitted by default.
 
@@ -618,14 +639,15 @@ class Job:
     A watcher thread on the job's completion port sets low memory priority on every new process, records
     every PID that ever joined (for the orphan sweep) and notes when the cap is hit."""
 
-    def __init__(self, cap_mb: int, label: str = "job"):
+    def __init__(self, cap_mb: int, label: str = "job", *, owns_heavy_slot: bool = False):
         self.cap_mb, self.label, self.started = int(cap_mb), label, time.time()
         self.seen: dict[int, float] = {}
         self.commands: dict[int, str] = {}
         self.cap_hit = False
         self.on_tick = None            # called about every 5 s from the watcher (heavy jobs report their use)
         self._closed = False
-        self.handle = _check(CreateJobObjectW(None, None), "CreateJobObject")
+        self.heavy_job_name = HEAVY_JOB_PREFIX + uuid.uuid4().hex if owns_heavy_slot else None
+        self.handle = _check(CreateJobObjectW(None, self.heavy_job_name), "CreateJobObject")
         self.port = None
         try:
             lim = ExtendedLimit()
@@ -693,6 +715,10 @@ class Job:
         per python process on this 20-thread laptop, measured Dec 8; ~90 MB at 2 threads), so the job's
         environment gets OPENBLAS_NUM_THREADS=2 unless the caller set it."""
         env = dict(os.environ if kw.get("env") is None else kw["env"])
+        # Keep the marker tied to the slot owner's tree, even with an explicit child environment.
+        env = {k: v for k, v in env.items() if k.upper() != HEAVY_JOB_ENV}
+        if heavy_job := self.heavy_job_name or os.environ.get(HEAVY_JOB_ENV):
+            env[HEAVY_JOB_ENV] = heavy_job
         if not any(k.upper() == "OPENBLAS_NUM_THREADS" for k in env):
             env["OPENBLAS_NUM_THREADS"] = "2"
         kw["env"] = env
@@ -762,7 +788,7 @@ def admit(label: str, *, heavy: bool, cap_mb: int | None = None, avail: int | No
             holders.pop(lock.slot, None)   # do not reserve headroom for the job being planned
         held = reserved_mb(cfg, holders)
         cap = plan_cap(heavy, avail, cfg, cap_mb, held)
-        job = Job(cap, label)
+        job = Job(cap, label, owns_heavy_slot=lock is not None)
     except Refused as e:
         if lock:
             lock.release()
@@ -905,23 +931,28 @@ def _stream(s):
 
 
 def run(cmd: list[str], *, heavy: bool = False, cap_mb: int | None = None, title: str | None = None) -> int:
-    """Run one command inside its own guarded job; return its exit code (REFUSED_EXIT if not admitted)."""
+    """Run a guarded command and return its exit code (REFUSED_EXIT if not admitted)."""
     if (ROOT / "STOP").exists():
         print("memguard: REFUSED: STOP is set.", file=sys.stderr)
         return REFUSED_EXIT
     exe = shutil.which(cmd[0]) or cmd[0]
     cmd = (["cmd.exe", "/d", "/c"] if exe.lower().endswith((".cmd", ".bat")) else []) + [exe, *cmd[1:]]
     label = "run " + (title or Path(exe).name)[:120]   # never log raw command lines
-    try:
-        import scheduler
-        from worker import pending_workers
-        row = {"registry": "", "title": label, "heavy": heavy, "cap_mb": cap_mb,
-               "queued_since": time.time(), "priority": "normal"}
-        with scheduler.locked(STATE):
-            job, lock, _ = scheduler.admit_locked(STATE, row, pending_workers(STATE) + [row])
-    except Refused as e:
-        print(f"memguard: REFUSED: {e}", file=sys.stderr)
-        return REFUSED_EXIT
+    job = lock = None
+    if heavy and in_heavy_job():
+        log("NESTED", f"{label} (heavy): reusing the parent job's heavy slot and memory cap"
+                      + (f" (ignoring --cap-mb {cap_mb})" if cap_mb is not None else ""))
+    else:
+        try:
+            import scheduler
+            from worker import pending_workers
+            row = {"registry": "", "title": label, "heavy": heavy, "cap_mb": cap_mb,
+                   "queued_since": time.time(), "priority": "normal"}
+            with scheduler.locked(STATE):
+                job, lock, _ = scheduler.admit_locked(STATE, row, pending_workers(STATE) + [row])
+        except Refused as e:
+            print(f"memguard: REFUSED: {e}", file=sys.stderr)
+            return REFUSED_EXIT
     rc, result = 1, None
     try:
         # With a console the child shares it (no new window; Ctrl+C reaches both). Without one it gets a hidden
@@ -929,7 +960,9 @@ def run(cmd: list[str], *, heavy: bool = False, cap_mb: int | None = None, title
         console = has_console()
         stdio = {} if console else {"stdin": _stream(sys.stdin), "stdout": _stream(sys.stdout),
                                     "stderr": _stream(sys.stderr)}
-        proc = job.spawn(cmd, creationflags=0 if console else NO_WINDOW, **stdio)
+        # No breakaway: the nested command and its descendants are still owned by the parent job.
+        spawn = job.spawn if job is not None else subprocess.Popen
+        proc = spawn(cmd, creationflags=0 if console else NO_WINDOW, **stdio)
         while True:
             try:
                 rc = proc.wait(0.5)
@@ -942,10 +975,12 @@ def run(cmd: list[str], *, heavy: bool = False, cap_mb: int | None = None, title
         print(f"memguard: could not start {cmd[0]}: {e}", file=sys.stderr)
         rc = 127
     finally:
-        result = finish(job, lock)
+        if job is not None:
+            result = finish(job, lock)
     sys.stdout.flush()
-    for line in filter(None, result["note"].split("; ")):   # "memory cap hit: ..." comes first when it happened
-        print(f"memguard: {line}", file=sys.stderr)
+    if result is not None:
+        for line in filter(None, result["note"].split("; ")):   # "memory cap hit: ..." comes first when it happened
+            print(f"memguard: {line}", file=sys.stderr)
     return rc
 
 
@@ -988,8 +1023,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     split = argv.index("--")
     ap = argparse.ArgumentParser(prog="memguard.py run")
-    ap.add_argument("--heavy", action="store_true", help="heavy media job: uses a slot, cap up to guard.worker_job_memory_mb")
-    ap.add_argument("--cap-mb", type=int, help="memory cap for the whole process tree, in MB")
+    ap.add_argument("--heavy", action="store_true", help="heavy media job: reuses the parent heavy job or takes a slot")
+    ap.add_argument("--cap-mb", type=int, help="memory cap in MB for a new job (nested heavy runs inherit the parent cap)")
     ap.add_argument("--title", help="label for guard.log")
     a = ap.parse_args(argv[1:split])
     if a.cap_mb is not None and a.cap_mb < 64:
