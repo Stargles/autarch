@@ -3,6 +3,9 @@
   python autarch/tell.py chat "text"       say something in #executive-chat (your normal reply
                                            text is streamed there anyway). Kevin does NOT answer
                                            asks in chat: never ask him for anything there.
+  python autarch/tell.py chat "text" --attach path/to/clip.mp4 [--attach ...]
+        Attach clips, images, audio or PDFs from inside the repo, excluding secrets/.
+        Allowed: .mp4 .webm .png .jpg .jpeg .gif .wav .mp3 .pdf, up to 10 MB per file.
   python autarch/tell.py approval --title "Open an Etsy shop?" "why, cost, risk, alternatives"
         ONLY for spending money or a critical decision -> its own post in #approvals (rare;
         an answer may take weeks: never wait for one)
@@ -26,14 +29,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import mimetypes
+import re
+import stat
 import sys
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import discord  # noqa: E402
 
-STATE = Path(__file__).resolve().parent / "state"
+ROOT = Path(__file__).resolve().parent.parent
+STATE = ROOT / "autarch" / "state"
+ATTACH_LIMIT = 10 * 1024 * 1024
+ATTACH_EXTS = {".mp4", ".webm", ".png", ".jpg", ".jpeg", ".gif", ".wav", ".mp3", ".pdf"}
 
 
 def _text(args: argparse.Namespace, parser: argparse.ArgumentParser) -> str:
@@ -51,6 +61,69 @@ def _append(name: str, rec: dict) -> None:
     STATE.mkdir(exist_ok=True)
     with (STATE / name).open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _attach_path(path: Path) -> Path:
+    # Check the supplied path and the resolved target (including links and junctions).
+    for candidate in (path.absolute(), path.resolve()):
+        if not candidate.is_relative_to(ROOT):
+            raise ValueError("attachments must be inside the repo")
+        parts = candidate.relative_to(ROOT).parts
+        if any(part.casefold() == "secrets" for part in parts):
+            raise ValueError("attachments cannot be inside secrets/")
+        if any(":" in part for part in parts):
+            raise ValueError("attachments must be regular files")
+        if candidate.suffix.lower() not in ATTACH_EXTS:
+            raise ValueError(f"unsupported attachment extension (allowed: {' '.join(sorted(ATTACH_EXTS))})")
+    return candidate
+
+
+def _attachment_form(text: str, paths: list[Path]) -> tuple[bytes, str]:
+    nonce = uuid.uuid4().hex
+    boundary = f"----AutarchForm{nonce}"
+    attachments, files = [], []
+    size = 0
+    for index, path in enumerate(paths):
+        file_stat = path.stat()
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise ValueError("attachments must be regular files")
+        too_large = f"attachment {index + 1} exceeds 10 MB; re-encode or resize it before sending"
+        if file_stat.st_size > ATTACH_LIMIT:
+            raise ValueError(too_large)
+        with path.open("rb") as source:
+            data = source.read(ATTACH_LIMIT + 1)
+        if len(data) > ATTACH_LIMIT:
+            raise ValueError(too_large)
+        name = re.sub(r"[^a-zA-Z0-9._-]", "_", path.name)
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        attachments.append({"id": index, "filename": name})
+        part = (f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="files[{index}]"; filename="{name}"\r\n'
+                f"Content-Type: {mime}\r\n\r\n").encode("ascii") + data + b"\r\n"
+        size += len(part)
+        if size >= 25 * 1024 * 1024:
+            raise ValueError("Discord requests are limited to 25 MiB; send fewer attachments at once")
+        files.append(part)
+    payload = json.dumps({"content": text, "allowed_mentions": {"parse": []},
+                          "nonce": nonce[:24], "enforce_nonce": True, "attachments": attachments}).encode("utf-8")
+    head = (f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="payload_json"\r\n'
+            "Content-Type: application/json\r\n\r\n").encode("ascii")
+    tail = f"--{boundary}--\r\n".encode("ascii")
+    if size + len(head) + len(payload) + 2 + len(tail) > 25 * 1024 * 1024:
+        raise ValueError("Discord requests are limited to 25 MiB; send fewer attachments at once")
+    return b"".join([head, payload, b"\r\n", *files, tail]), f"multipart/form-data; boundary={boundary}"
+
+
+def _post_attachments(chunks: list[str], data: bytes, content_type: str) -> list[str]:
+    settings = discord.settings()
+    route = f"/channels/{settings['channels']['chat']}/messages"
+    token = settings["token"]
+    ids = [discord._req("POST", route, token, data=data, content_type=content_type)["id"]]
+    for part in chunks[1:]:
+        ids.append(discord._req("POST", route, token,
+                                {"content": part, "allowed_mentions": {"parse": []}})["id"])
+    return ids
 
 
 def inbox() -> None:
@@ -152,6 +225,8 @@ def main(argv: list[str]) -> int:
     if kind in {"chat", "log", "approval"}:
         parser.add_argument("--file", type=Path)
         parser.add_argument("text", nargs="*")
+    if kind == "chat":
+        parser.add_argument("--attach", type=Path, action="append", default=[])
     if kind == "approval":
         parser.add_argument("--title")
         parser.add_argument("--task", action="store_true")
@@ -176,6 +251,15 @@ def main(argv: list[str]) -> int:
                     parser.error(f"approval {field} must be at least 10 characters")
         elif kind in {"chat", "log"} and not text:
             parser.error("nothing to send")
+        if kind == "chat" and args.attach:
+            chunks = discord._chunks(text)
+            try:
+                paths = [_attach_path(path) for path in args.attach]
+                form = _attachment_form(chunks[0], paths)
+            except (OSError, RuntimeError):
+                parser.error("cannot read attachment; check that each file exists and is readable")
+            except ValueError as exc:
+                parser.error(str(exc))
     except SystemExit as exc:
         return exc.code
 
@@ -188,7 +272,10 @@ def main(argv: list[str]) -> int:
         return decide([args.id, args.outcome, *args.note])
     if kind == "approvals":
         return list_open()
-    ids = discord.post(kind, text)
+    if kind == "chat" and args.attach:
+        ids = _post_attachments(chunks, *form)
+    else:
+        ids = discord.post(kind, text)
     _append("outbox.jsonl", {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "channel": kind, "text": text, "messages": ids})
     print(f"posted to #{kind} ({len(ids)} message(s))")
     return 0

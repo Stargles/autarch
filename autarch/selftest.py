@@ -1945,7 +1945,7 @@ def check_memguard(tmp: Path) -> None:
     # 3. A real job: the limits are set at creation (cap, below-normal CPU, kill-on-close, no breakaway), a child
     #    started through WorkerRun.spawn is inside it with low memory priority, a child allocating past the cap
     #    is stopped by the cap while the system stays fine, and ending the run ends everything left in the job.
-    with patch.object(mg, "LOG", log):
+    with patch.object(mg, "LOG", log), patch.object(mg, "STATE", state):
         before = mg.available_mb()
         job = mg.Job(300, "selftest job")
         try:
@@ -1969,7 +1969,8 @@ def check_memguard(tmp: Path) -> None:
                              creationflags=NO_WINDOW).wait(30) == 5
             run = worker.WorkerRun("c" * 32, "Guard check")
             run.job = job
-            with patch.object(worker, "ROOT", tmp / "no-stop-here"), patch.object(worker, "STATE", state):
+            with (patch.object(worker, "ROOT", tmp / "no-stop-here"), patch.object(worker, "STATE", state),
+                  patch.object(worker, "WORKERS", state / "workers")):
                 sleeper = run.spawn([sys.executable, "-c", "import time; time.sleep(60)"], creationflags=NO_WINDOW)
                 assert sleeper.pid in job.pids(), "WorkerRun.spawn started a process outside the job"
                 assert mg.memory_priority(sleeper.pid) == mg.MEMORY_PRIORITY_LOW
@@ -2049,30 +2050,71 @@ def check_memguard(tmp: Path) -> None:
     row = json.loads((state / "results" / f"{'9' * 32}.json").read_text(encoding="utf-8"))
     assert "[guard] 1 process(es) still running at the end were ended with the job (python.exe)" in row["report"], row
 
-    # 6. Orphan sweep: a live process whose parent was in the job but which is not, is killed (and its children);
-    #    a child of a PID that is alive again (reused by someone else) or born before the parent joined is not.
+    # 6. Orphan sweep uses fake handles and isolated registry state. Only a verified live chain may be swept,
+    #    leaf first. Reused/exited parents, worker and runner launchers, and other Job Objects are protected.
     import process_guard as pg
     P = pg.Process
-    table = {200: P(200, 100, "ffmpeg.exe"), 300: P(300, 101, "notepad.exe"), 101: P(101, 4, "explorer.exe"),
-             400: P(400, 100, "old.exe"), 500: P(500, 200, "python.exe"), 600: P(600, 100, "msedge.exe"),
-             601: P(601, 100, "msedge.exe"), 602: P(602, 100, "msedge.exe"), 603: P(603, 100, "msedge.exe"),
-             604: P(604, 600, "crashpad.exe"), 605: P(605, 100, "msedge.exe")}
-    born = {200: 50.0, 300: 60.0, 400: 5.0, 500: 70.0, **{p: 60.0 for p in range(600, 606)}}
+    table = {100: P(100, 4, "python.exe"), 101: P(101, 4, "conhost.exe"), 103: P(103, 4, "python.exe"),
+             200: P(200, 100, "ffmpeg.exe"), 300: P(300, 101, "notepad.exe"), 301: P(301, 102, "notepad.exe"),
+             302: P(302, 103, "notepad.exe"), 400: P(400, 100, "old.exe"), 500: P(500, 200, "python.exe"),
+             **{p: P(p, 100, "msedge.exe") for p in (600, 601, 602, 603, 605)},
+             604: P(604, 600, "crashpad.exe"), **{p: P(p, 100, "python.exe") for p in range(700, 708)}}
+    born = {100: 40.0, 101: 55.0, 102: 40.0, 103: 40.0, 200: 50.0, 301: 61.0, 400: 5.0, 500: 70.0}
+    registry = state / "sweep-workers"
+    registry.mkdir()
+    for pid, registered_born in ((700, 60.0), (706, 50.0)):
+        (registry / f"{pid}.json").write_text(json.dumps({"pid": pid, "born": registered_born}), encoding="utf-8")
     profile = Path.home() / ".autarch-secrets" / "edge-profile"
     own_flag = f"--user-data-dir={profile}"
     marker = "NOT_A_REAL_SECRET_123"
-    args = {200: ["ffmpeg.exe", "-i", marker], 600: ["msedge.exe", f"https://example.test/?token={marker}"],
-            602: ["msedge.exe", own_flag + "-other"], 603: ["msedge.exe", own_flag],
-            605: ["msedge.exe", own_flag, r"/user-data-dir=C:\other"]}
+    args = {p: [proc.image, "render.py"] for p, proc in table.items() if p not in (601, 705)}
+    args.update({200: ["ffmpeg.exe", "-i", marker], 600: ["msedge.exe", f"https://example.test/?token={marker}"],
+                 602: ["msedge.exe", own_flag + "-other"], 603: ["msedge.exe", own_flag],
+                 605: ["msedge.exe", own_flag, r"/user-data-dir=C:\other"],
+                 701: ["python.exe", "-B", r"C:\Autarch\autarch\WORKER.py"],
+                 702: ["python.exe", "-u", "autarch/run.py"]})
     parent = mg.command_label("python.exe", ["python.exe", "autarch/worker.py", "--key", marker])
     killed = []
-    with (patch.object(pg, "snapshot", side_effect=lambda: {p: r for p, r in table.items() if p not in killed}),
+    late_checks = []
+
+    def final_snapshot():
+        # The first snapshot missed the recycled conhost. The unrelated child is
+        # newer than both instances, so an age check alone would let it through.
+        return {p: proc for p, proc in table.items() if p != 101}
+
+    def wait_for_process(pid, _ms):
+        if pid == 103:
+            # This matching parent exits only after its first liveness probe.
+            late_checks.append(pid)
+            if len(late_checks) > 1:
+                return 0
+        return 0 if pid == 102 or pid in killed else pg.WAIT_TIMEOUT
+
+    membership_checks = {}
+
+    def is_in_job(pid, job_handle, result):
+        assert job_handle is None, "sweep must query membership in any Job Object"
+        membership_checks[pid] = membership_checks.get(pid, 0) + 1
+        result._obj.value = pid == 703 or (pid == 707 and membership_checks[pid] > 1)
+        return pid != 704  # membership could not be read
+
+    with (patch.object(pg, "snapshot", side_effect=[final_snapshot(), table]),
           patch.object(pg, "arguments", side_effect=lambda pids: {p: args[p] for p in pids if p in args}),
-          patch.object(mg, "created_at", side_effect=born.get), patch.object(mg, "log") as events,
-          patch.object(mg, "kill_pid", side_effect=lambda pid, born, image: killed.append(pid) or True)):
-        got = mg.sweep_orphans({100: 40.0, 101: 40.0}, {100: parent}, "selftest")
-    assert sorted(p for p, _ in got) == sorted(killed) == [200, 500, 603], got
+          patch.object(mg, "_with_process", side_effect=lambda pid, _access, fn: fn(pid)),
+          patch.object(mg, "_created_at", side_effect=lambda pid: born.get(pid, 60.0)),
+          patch.object(mg, "WaitForSingleObject", side_effect=wait_for_process),
+          patch.object(mg, "_image", side_effect=lambda pid: table[pid].image),
+          patch.object(mg, "IsProcessInJob", side_effect=is_in_job), patch.object(mg, "log") as events,
+          patch.object(mg, "TerminateProcess", side_effect=lambda pid, _code: killed.append(pid) or True)):
+        got = mg.sweep_orphans({(100, 40.0): parent, (101, 40.0): "conhost.exe",
+                                (102, 40.0): "", (103, 40.0): ""}, "selftest", registry)
+    assert 300 not in killed, "reused parent PID authorized a kill"
+    assert 700 not in killed, "registered worker PID and birth were ignored"
+    assert 200 in killed and 500 in killed and killed.index(500) < killed.index(200), "verified escape was not swept"
+    assert sorted(p for p, _ in got) == sorted(killed) == [200, 500, 603, 706], got
     rows = [call.args for call in events.call_args_list]
+    assert {int(re.search(r"\bpid=(\d+)", line)[1]) for event, line in rows if event == "SUSPECT"} == {
+        300, 301, 302, 400, 700, 701, 702, 703, 704, 705, 707}
     assert {int(re.search(r"\bpid=(\d+)", line)[1]) for event, line in rows if event == "ORPHAN-PROTECTED"} == {
         600, 601, 602, 605}
     assert any(event == "ORPHAN-KILL" and "pid=200 parent_pid=100 parent_command=python.exe autarch/worker.py" in line
@@ -2084,10 +2126,10 @@ def check_memguard(tmp: Path) -> None:
     assert not mg.autarch_edge(["msedge.exe", "--user-data-dir", str(profile)])
     assert mg.autarch_edge(["msedge.exe", f"--user-data-dir={profile.resolve()}"])
     with (patch.object(mg, "_with_process", side_effect=lambda _pid, _access, fn: fn(7)),
-          patch.object(mg, "_created_at", return_value=9.0), patch.object(mg, "_image", return_value="msedge.exe"),
+          patch.object(mg, "_live_birth", return_value=9.0), patch.object(mg, "_image", return_value="msedge.exe"),
           patch.object(mg, "TerminateProcess") as terminate):
-        assert not mg.kill_pid(7, 8.0, "msedge.exe") and not terminate.called, "a recycled PID could be killed"
-        assert not mg.kill_pid(7, 9.0, "python.exe") and not terminate.called, "a changed image could be killed"
+        assert not mg.kill_pid(7, 8.0, "msedge.exe", lambda: True) and not terminate.called, "recycled candidate"
+        assert not mg.kill_pid(7, 9.0, "python.exe", lambda: True) and not terminate.called, "changed image"
 
     # No browser is started. The child actually invokes webbrowser with the inherited
     # setting, but patches its Windows fallback so a regression cannot open Kevin's Edge.
@@ -2748,7 +2790,7 @@ def check_librarian(tmp: Path) -> None:
             assert "WHAT AUTARCH ALREADY KNOWS (follow it)" in main[3] and pack.strip() in main[3], run.librarian_note
             assert "The librarian already gathered" in main[3] and "kb.py context" not in main[3]
             assert run.librarian_job is None
-            finish.assert_called_with(stage_job.return_value)
+            finish.assert_called_with(stage_job.return_value, workers=worker.WORKERS)
             post.assert_called_once()
             assert f"{len(pack.encode('utf-8'))} bytes" in post.call_args.args[2]
         load.assert_not_called()
@@ -3128,6 +3170,81 @@ def check_tell_parser(tmp: Path) -> None:
         post.assert_called_once_with("chat", "Valid message")
 
 
+def check_tell_attachments(tmp: Path) -> None:
+    from contextlib import chdir
+    from email import policy
+    from email.parser import BytesParser
+
+    import tell
+
+    root = tmp / "tell-attachments"
+    (root / "secrets").mkdir(parents=True)
+    (root / "clip.MP4").write_bytes(b"clip data")
+    (root / "still image.png").write_bytes(b"image data")
+    (root / "secrets" / "private.jpg").touch()
+    (root / "folder.png").mkdir()
+    (root / "note.txt").touch()
+    outside = tmp / "outside.png"
+    outside.touch()
+    with (root / "oversize.mp4").open("wb") as large:
+        large.truncate(tell.ATTACH_LIMIT + 1)
+    refusals = [
+        ("secrets/private.jpg", "inside secrets/"),
+        (str(outside), "inside the repo"),
+        ("../outside.png", "inside the repo"),
+        ("note.txt", "unsupported attachment extension"),
+        ("folder.png", "regular files"),
+        ("missing.png", "cannot read attachment"),
+        ("oversize.mp4", "exceeds 10 MB; re-encode"),
+    ]
+    try:
+        (root / "alias.jpg").symlink_to(root / "secrets" / "private.jpg")
+    except OSError:  # Windows may require developer mode or elevation.
+        pass
+    else:
+        refusals.append(("alias.jpg", "inside secrets/"))
+
+    with (chdir(root), patch.object(tell, "ROOT", root.resolve()),
+          patch.object(tell, "STATE", root / "state"),
+          patch.object(tell.discord, "settings",
+                       return_value={"channels": {"chat": "chat-id"}, "token": "fake"}) as settings,
+          patch.object(tell.discord, "_req", side_effect=[{"id": "with-files"}, {"id": "remainder"}]) as request,
+          redirect_stdout(io.StringIO())):
+        for bad_path, message in refusals:
+            with redirect_stderr(io.StringIO()) as errors:
+                assert tell.main(["chat", "Review", "--attach", "clip.MP4", "--attach", bad_path]) == 2
+            assert message in errors.getvalue(), (bad_path, errors.getvalue())
+        with redirect_stderr(io.StringIO()) as errors:
+            assert tell.main(["log", "Review", "--attach", "clip.MP4"]) == 2
+        assert "unrecognized arguments" in errors.getvalue()
+        settings.assert_not_called()
+        request.assert_not_called()
+        assert not (root / "state").exists()
+
+        first = "Review " + "a" * tell.discord.MAX
+        text = first + " tail"
+        assert tell.main(["chat", "--attach", "clip.MP4", text, "--attach", "still image.png"]) == 0
+        upload, followup = request.call_args_list
+        assert upload.args == ("POST", "/channels/chat-id/messages", "fake")
+        content_type = upload.kwargs["content_type"]
+        assert content_type.startswith("multipart/form-data; boundary=")
+        form = BytesParser(policy=policy.default).parsebytes(
+            f"Content-Type: {content_type}\r\n\r\n".encode("ascii") + upload.kwargs["data"])
+        payload_part, clip, image = form.iter_parts()
+        payload = json.loads(payload_part.get_payload(decode=True))
+        chunks = tell.discord._chunks(text)
+        assert payload["content"] == chunks[0] and payload["allowed_mentions"] == {"parse": []}
+        assert payload["attachments"] == [{"id": 0, "filename": "clip.MP4"},
+                                          {"id": 1, "filename": "still_image.png"}]
+        for index, (part, data) in enumerate(((clip, b"clip data"), (image, b"image data"))):
+            assert part.get_param("name", header="Content-Disposition") == f"files[{index}]"
+            assert part.get_filename() == payload["attachments"][index]["filename"]
+            assert part.get_payload(decode=True) == data
+        assert followup.args == (*upload.args, {"content": chunks[1], "allowed_mentions": {"parse": []}})
+        outbox = json.loads((root / "state" / "outbox.jsonl").read_text(encoding="utf-8"))
+        assert (outbox["text"], outbox["messages"]) == (text, ["with-files", "remainder"])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--require-clean", action="store_true", help="refuse to load uncommitted code")
@@ -3153,6 +3270,7 @@ def main() -> int:
         tmp = Path(tempfile.mkdtemp(prefix="selftest-", dir=scratch))
         try:
             check_tell_parser(tmp)
+            check_tell_attachments(tmp)
             check_kb(tmp)
             check_ytlock(tmp)
             check_archive(tmp)

@@ -68,7 +68,9 @@ INFO_ACCOUNTING, INFO_PID_LIST, INFO_PORT, INFO_EXTENDED = 1, 3, 7, 9
 JOB_OBJECT_QUERY = 0x4
 MSG_NEW_PROCESS, MSG_JOB_MEMORY_LIMIT = 6, 10
 PROCESS_TERMINATE, PROCESS_SET_INFORMATION, PROCESS_QUERY_LIMITED = 0x1, 0x200, 0x1000
+SYNCHRONIZE = 0x100000
 MEMORY_PRIORITY_LOW, PROCESS_MEMORY_PRIORITY = 2, 0   # winnt.h: VERY_LOW 1, LOW 2, ... NORMAL 5
+ProcessIdentity = tuple[int, float]  # PID and GetProcessTimes creation time
 
 
 class Refused(Exception):
@@ -169,6 +171,7 @@ if _k32 is not None:
     SetProcessInformation = _api("SetProcessInformation", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD)
     GetProcessInformation = _api("GetProcessInformation", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD)
     GetProcessTimes = _api("GetProcessTimes", W.BOOL, W.HANDLE, *[C.POINTER(W.FILETIME)] * 4)
+    WaitForSingleObject = _api("WaitForSingleObject", W.DWORD, W.HANDLE, W.DWORD)
     GetProcessMemoryInfo = _api("K32GetProcessMemoryInfo", W.BOOL, W.HANDLE, C.POINTER(MemCounters), W.DWORD)
     GlobalMemoryStatusEx = _api("GlobalMemoryStatusEx", W.BOOL, C.POINTER(MemoryStatus))
     CreateToolhelp32Snapshot = _api("CreateToolhelp32Snapshot", W.HANDLE, W.DWORD, W.DWORD)
@@ -235,6 +238,16 @@ def created_at(pid: int) -> float | None:
     return _with_process(pid, PROCESS_QUERY_LIMITED, _created_at)
 
 
+def _live_birth(handle) -> float | None:
+    born = _created_at(handle)
+    return born if WaitForSingleObject(handle, 0) == processes.WAIT_TIMEOUT else None
+
+
+def live_birth(pid: int) -> float | None:
+    """The current instance's birth time, only if the same handle proves it is alive."""
+    return _with_process(pid, PROCESS_QUERY_LIMITED | SYNCHRONIZE, _live_birth)
+
+
 def private_mb(pid: int) -> float:
     def read(h):
         m = MemCounters(cb=C.sizeof(MemCounters))
@@ -250,11 +263,21 @@ def _image(handle) -> str:
     return ""
 
 
-def kill_pid(pid: int, born: float, image: str) -> bool:
-    # Check and terminate on the same handle. PID reuse may have happened before
-    # the creation-time probe (different image) or after it (different birth time).
-    return bool(_with_process(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED,
-                              lambda h: _created_at(h) == born and _image(h) == image and TerminateProcess(h, 1)))
+def _in_any_job(handle) -> bool | None:
+    member = W.BOOL()
+    return bool(member.value) if IsProcessInJob(handle, None, C.byref(member)) else None
+
+
+def in_any_job(pid: int, born: float) -> bool | None:
+    return _with_process(pid, PROCESS_QUERY_LIMITED,
+                         lambda h: _in_any_job(h) if _created_at(h) == born else None)
+
+
+def kill_pid(pid: int, born: float, image: str, authorized) -> bool:
+    # Recheck identity and job membership on the very handle used to terminate.
+    return bool(_with_process(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED | SYNCHRONIZE,
+                              lambda h: _live_birth(h) == born and _image(h) == image
+                              and authorized() and _in_any_job(h) is False and TerminateProcess(h, 1)))
 
 
 def resume_process(pid: int) -> int:
@@ -637,12 +660,11 @@ def observed_command(pid: int) -> str | None:
 class Job:
     """One Job Object: memory cap, below-normal CPU, low memory priority, kill-on-close, no breakaway.
     A watcher thread on the job's completion port sets low memory priority on every new process, records
-    every PID that ever joined (for the orphan sweep) and notes when the cap is hit."""
+    process instances that joined (for the orphan sweep) and notes when the cap is hit."""
 
     def __init__(self, cap_mb: int, label: str = "job", *, owns_heavy_slot: bool = False):
         self.cap_mb, self.label, self.started = int(cap_mb), label, time.time()
-        self.seen: dict[int, float] = {}
-        self.commands: dict[int, str] = {}
+        self.seen: dict[ProcessIdentity, str] = {}
         self.cap_hit = False
         self.on_tick = None            # called about every 5 s from the watcher (heavy jobs report their use)
         self._closed = False
@@ -680,10 +702,12 @@ class Job:
                 if msg.value == MSG_NEW_PROCESS and pid:
                     born = _with_process(pid, PROCESS_QUERY_LIMITED, self._member_birth)
                     if born is not None:
-                        self.seen.setdefault(pid, born)
-                        _with_process(pid, PROCESS_SET_INFORMATION, set_low_priority)
-                        if pid not in self.commands and (command := observed_command(pid)):
-                            self.commands.setdefault(pid, command)
+                        identity = pid, born
+                        self.seen.setdefault(identity, "")
+                        _with_process(pid, PROCESS_QUERY_LIMITED | PROCESS_SET_INFORMATION,
+                                      lambda h: self._member_birth(h) == born and set_low_priority(h))
+                        if not self.seen[identity] and (command := observed_command(pid)) and created_at(pid) == born:
+                            self.seen[identity] = command
                 elif msg.value == MSG_JOB_MEMORY_LIMIT and not self.cap_hit:
                     self.cap_hit = True
                     log("CAP-HIT", f"{self.label}: the job reached its {self.cap_mb} MB memory cap "
@@ -702,11 +726,13 @@ class Job:
             return _created_at(handle)
         return None
 
-    def add(self, handle, pid: int) -> None:
+    def add(self, handle, pid: int) -> float | None:
         _check(AssignProcessToJobObject(self.handle, handle), "AssignProcessToJobObject")
-        if (born := _created_at(handle)) is not None:
-            self.seen[pid] = born
+        born = _created_at(handle)
+        if born is not None:
+            self.seen.setdefault((pid, born), "")
         set_low_priority(handle)
+        return born
 
     def spawn(self, cmd, **kw) -> subprocess.Popen:
         """Popen the command suspended, put it in the job, then let it run: it cannot start anything outside
@@ -724,10 +750,10 @@ class Job:
         kw["env"] = env
         proc = subprocess.Popen(cmd, creationflags=kw.pop("creationflags", NO_WINDOW) | CREATE_SUSPENDED, **kw)
         try:
-            self.add(int(proc._handle), proc.pid)
-            if isinstance(cmd, (list, tuple)) and cmd:
+            born = self.add(int(proc._handle), proc.pid)
+            if born is not None and isinstance(cmd, (list, tuple)) and cmd:
                 argv = list(map(os.fsdecode, cmd))
-                self.commands[proc.pid] = command_label(ntpath.basename(argv[0]), argv)
+                self.seen[proc.pid, born] = command_label(ntpath.basename(argv[0]), argv)
             if resume_process(proc.pid) < 1:
                 raise OSError("could not resume the guarded process")
         except BaseException:
@@ -828,40 +854,119 @@ def autarch_edge(argv: list[str]) -> bool:
             and normalize(switches[0][2]) in spellings)
 
 
-def sweep_orphans(seen: dict[int, float], commands: dict[int, str], label: str) -> list[tuple[int, str]]:
-    """End eligible orphans and log each decision. Do not adopt or descend into protected Edge trees."""
-    seen = dict(seen)
-    commands = dict(commands)
-    checked = set(seen)
-    killed: list[tuple[int, str]] = []
+def _worker_protection(workers: Path, identity: ProcessIdentity) -> str:
+    pid, born = identity
+    try:
+        for path in workers.iterdir():
+            if path.suffix.lower() != ".json":
+                continue
+            row = processes.read_state(path)
+            if row is None:
+                return "worker registry unreadable"
+            if row and not processes.process_id(row.get("pid")):
+                return "worker registry identity unreadable"
+            if row.get("pid") == pid:
+                worker_born = row.get("born")
+                if type(worker_born) not in (float, int) or not worker_born > 0 or worker_born == born:
+                    return "registered worker or unverified worker identity"
+    except FileNotFoundError:
+        pass  # No registry directory yet (e.g. standalone memguard).
+    except OSError:
+        return "worker registry unreadable"
+    return ""
+
+
+def _autarch_launcher(argv: list[str]) -> bool:
+    names = {"worker.py", "run.py"}
+    return (any(ntpath.basename(arg).lower() in names for arg in argv)
+            or any(flag == "-m" and module.lower() in {"worker", "run", "autarch.worker", "autarch.run"}
+                   for flag, module in zip(argv, argv[1:])))
+
+
+def sweep_orphans(seen: dict[ProcessIdentity, str], label: str, workers: Path) -> list[tuple[int, str]]:
+    """End escaped descendants only while their full chain to this job is still verifiable."""
+    commands = dict(seen)
+    parent_pids = {pid for pid, _ in commands}
+    if not parent_pids:
+        return []
+    table = processes.snapshot()
+    # PID-only links only nominate candidates. A process is admitted to the chain
+    # below only after both ends of its link have been identified by birth.
+    chains: dict[ProcessIdentity, tuple[ProcessIdentity, ...]] = {identity: () for identity in commands}
+    checked: set[ProcessIdentity] = set(chains)
+    planned = []
     for _ in range(8):
-        table = processes.snapshot()
-        found = [(p, born) for p in table.values()
-                 if p.pid not in checked and p.parent in seen and p.parent not in table
-                 and (born := created_at(p.pid)) is not None and born >= seen[p.parent]]
+        found = []
+        for p in table.values():
+            if p.parent not in parent_pids:
+                continue
+            born = live_birth(p.pid)
+            if born is None:
+                log("SUSPECT", f"{label}: pid={p.pid} parent_pid={p.parent} (candidate not verifiably live)")
+                continue
+            identity = p.pid, born
+            if identity not in checked:
+                found.append((p, identity))
         if not found:
             break
         arguments = processes.arguments({p.pid for p, _ in found})
-        for p, born in found:
-            checked.add(p.pid)
+        next_parents = set()
+        for p, identity in found:
+            checked.add(identity)
             args = arguments.get(p.pid, [])
             command = command_label(p.image, args) if args else f"{p.image} <command unavailable>"
+            parent = p.parent, live_birth(p.parent)
             detail = (f"{label}: pid={p.pid} parent_pid={p.parent} "
-                      f"parent_command={commands.get(p.parent, '<unavailable>')} command={command}")
+                      f"parent_command={commands.get(parent) or '<unavailable>'} command={command}")
+            if parent not in chains or identity[1] <= parent[1]:
+                log("SUSPECT", f"{detail} (parent instance, liveness or creation order not verified)")
+                continue
             if p.image == "msedge.exe" and not autarch_edge(args):
                 log("ORPHAN-PROTECTED", f"{detail} (not verified as Autarch Edge)")
                 continue
-            if kill_pid(p.pid, born, p.image):
-                seen[p.pid] = born
-                commands[p.pid] = command
-                killed.append((p.pid, p.image))
-                log("ORPHAN-KILL", detail)
+            reason = _worker_protection(workers, identity)
+            if not reason and not args:
+                reason = "command unavailable"
+            if not reason and _autarch_launcher(args):
+                reason = "Autarch worker or runner not observed in this job"
+            if not reason and in_any_job(*identity) is not False:
+                reason = "in a Job Object or membership not verified"
+            if reason:
+                log("SUSPECT", f"{detail} ({reason})")
+                continue
+            chain = chains[parent] + (parent,)
+            planned.append((p, identity, chain, detail))
+            chains[identity] = chain
+            commands[identity] = command
+            next_parents.add(p.pid)
+        parent_pids = next_parents
+    if not planned:
+        return []
+
+    # Bind each parent link from the PID-only snapshot to the measured process
+    # instance, even if a candidate recycled its PID before the first birth probe.
+    current = processes.snapshot()
+    killed: list[tuple[int, str]] = []
+    for p, identity, chain, detail in reversed(planned):
+        # Kill leaves first so we never use an exited process as evidence for its children.
+        def authorized():
+            return (not _worker_protection(workers, identity)
+                    and all(live_birth(pid) == born for pid, born in chain))
+
+        if (current.get(p.pid) == p
+                and all(current.get(pid) == table[pid] for pid, _ in chain[1:])
+                and kill_pid(*identity, p.image, authorized)):
+            killed.append((p.pid, p.image))
+            log("ORPHAN-KILL", detail)
+        else:
+            log("SUSPECT", f"{detail} (final process, ancestry, registry or Job Object check did not authorize cleanup)")
     return killed
 
 
-def finish(job: Job, lock: HeavyLock | None = None) -> dict:
+def finish(job: Job, lock: HeavyLock | None = None, *, workers: Path | None = None) -> dict:
     """End a guarded job for good: note what was still running, close Autarch's Edge gracefully if the job
-    started it, terminate the job, check it is empty, sweep for orphans, log, release the heavy lock.
+    started it, sweep for verified escapes while their parents can still be checked, then terminate the job,
+    check it is empty, log, and release the heavy lock.
     Returns {cap_hit, peak_mb, cap_mb, leftovers, stuck, orphans, note}."""
     out = {"cap_mb": job.cap_mb, "cap_hit": False, "peak_mb": 0, "leftovers": [], "stuck": [], "orphans": []}
     try:
@@ -873,16 +978,16 @@ def finish(job: Job, lock: HeavyLock | None = None) -> dict:
         out["leftovers"] = [r for r in rows if r[1] != "conhost.exe"]   # a console host is not work left running
         if any(name == "msedge.exe" for _, name in out["leftovers"]):
             stop_browser()   # a hard kill leaves ghost windows in Alt+Tab; ask Edge to close first
+        try:
+            out["orphans"] = sweep_orphans(job.seen, job.label, STATE / "workers" if workers is None else workers)
+        except OSError as e:
+            log("ERROR", f"{job.label}: orphan sweep failed: {e}")
         out["stuck"] = job.terminate()
         try:
             out["peak_mb"] = job.peak_mb()
         except OSError:
             pass
         out["cap_hit"] = job.cap_hit or out["peak_mb"] >= job.cap_mb * 0.98
-        try:
-            out["orphans"] = sweep_orphans(job.seen, job.commands, job.label)
-        except OSError as e:
-            log("ERROR", f"{job.label}: orphan sweep failed: {e}")
     finally:
         job.close()
         if lock:

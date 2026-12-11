@@ -212,6 +212,7 @@ Kevin follows you on his phone. The runner mirrors your work automatically:
 - **#executive-log** gets one short status report per session: the closing message of each
   turn (see below). Don't post there yourself.
 - **#approvals** only for the three kinds of approval above.
+- `tell.py chat --attach <file>` sends a clip or image for Kevin to look at.
 
 Write for a person, not a log parser: plain sentences, no labels like "Decision:" or
 "Verified:", no walls of file paths, IDs or jargon unless he needs them.

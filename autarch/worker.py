@@ -696,7 +696,9 @@ def worker_environment(env, run_id: str) -> dict:
 class WorkerRun:
     def __init__(self, run_id: str, title: str):
         self.registry = WORKERS / f"{run_id}.json"
-        self.record = {"pid": os.getpid(), "title": title, "started": time.time(), "stop_protocol": 1}
+        pid = os.getpid()
+        self.record = {"pid": pid, "born": memguard.created_at(pid), "title": title,
+                       "started": time.time(), "stop_protocol": 1}
         self.proc = None
         self.job = self.lock = None     # the memory guard: every process this run starts lives in self.job
         self.browser_lock = None
@@ -750,9 +752,11 @@ class WorkerRun:
                 cfg = memguard.settings()
                 if heavy and (getattr(a, "cap_mb", None) or cfg["worker_job_memory_mb"]) < cfg["heavy_min_mb"]:
                     raise memguard.Refused(f"requested heavy cap is below guard.heavy_min_mb ({cfg['heavy_min_mb']} MB)")
+                if self.record["born"] is None:
+                    self.record["born"] = memguard.created_at(self.record["pid"])
                 self.record.update(heavy=heavy, browser=browser,
                                    cap_mb=getattr(a, "cap_mb", None), priority=getattr(a, "priority", "normal"),
-                                   pool=pool, queued_since=time.time(), born=memguard.created_at(os.getpid()))
+                                   pool=pool, queued_since=time.time())
             row = dict(self.record, registry=self.registry.name)
             queued = [w for w in pending_workers(STATE) if w["registry"] != self.registry.name]
             try:
@@ -809,13 +813,13 @@ class WorkerRun:
         return None
 
     def end_guard(self) -> str:
-        """Terminate the run's job (everything the agent started, background processes included), check it is
-        empty, sweep for orphans, and release any slots. Idempotent. Returns a report line ("" if nothing to say)."""
+        """Sweep verified escapes, then terminate the run's job, check it is empty, and release any slots.
+        Idempotent. Returns a report line ("" if nothing to say)."""
         if self.job is not None:
             job, lock, self.job, self.lock = self.job, self.lock, None, None
             browser_lock, self.browser_lock = self.browser_lock, None
             try:
-                self.guard_result = memguard.finish(job, lock)
+                self.guard_result = memguard.finish(job, lock, workers=WORKERS)
             finally:
                 if browser_lock:
                     browser_lock.release()
@@ -1021,7 +1025,7 @@ def build_librarian_pack(a, brief: str, run: WorkerRun, path: Path, hints: list[
         try:
             if timer.ident is not None:
                 timer.join()
-            memguard.finish(job)
+            memguard.finish(job, workers=WORKERS)
         finally:
             run.librarian_job = None
             run.librarian = False
