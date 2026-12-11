@@ -3356,6 +3356,78 @@ def check_kb_sleep(tmp: Path) -> None:
         assert zen.call_count == 2
 
 
+def check_watch(tmp: Path) -> None:
+    import base64
+
+    import watch
+
+    work = tmp / "watch"
+    work.mkdir()
+    video = work / "input.mp4"
+    video.write_bytes(b"test video with audio")
+    youtube = watch.parse_source("https://youtu.be/DCxcPj1oKjM?t=7::2:00-4:30", None)
+    assert youtube.video_id == "DCxcPj1oKjM" and youtube.span == (120, 270)
+    for source in ("https://youtube.com.evil.test/watch?v=DCxcPj1oKjM",
+                   "https://youtube.com@evil.test/watch?v=DCxcPj1oKjM",
+                   str(video) + "::3:42-2:00"):
+        try:
+            watch.parse_source(source, None)
+        except watch.WatchError:
+            pass
+        else:
+            raise AssertionError("watch accepted an invalid source or range")
+
+    model = watch.ROUTER_MODELS[0]
+    offer = {"id": model, "architecture": {"input_modalities": ["video", "audio"]},
+             "pricing": {"prompt": "0", "completion": "0", "request": "0"}}
+    assert watch.free_router_models({"data": [offer]}) == [model]
+    assert not watch.free_router_models({"data": [{**offer, "pricing": {"prompt": "1", "completion": "0"}}]})
+    assert not watch.free_router_models({"data": [{**offer, "architecture": {"input_modalities": ["video"]}}]})
+
+    with patch.object(watch, "ffmpeg_run", return_value="frame=900\nout_time_us=150000000\n") as ffmpeg:
+        clip = watch.prepare(youtube, video, work / "trimmed.mp4", "ffmpeg")
+        assert clip.start == 120 and clip.duration == 150
+        command = ffmpeg.call_args.args[1]
+        assert command[command.index("-ss") + 1] == "120.0"
+        assert command[command.index("-t") + 1] == "150.0"
+        assert {"0:v:0", "0:a:0"} <= set(command)
+
+    keyfile = work / "fake-key"
+    reply = {"candidates": [{"content": {"parts": [{"text": "I heard a chime."}]}}]}
+    with patch.object(watch, "STUDIO_KEY", keyfile), patch.object(watch, "api", return_value=reply) as api:
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "must-never-be-used"}):
+            try:
+                watch.gemini([], "Question")
+            except watch.WatchError:
+                pass
+            else:
+                raise AssertionError("watch accepted a Gemini key from the environment")
+        api.assert_not_called()
+        keyfile.write_text("offline-fake-key-for-dedicated-project", encoding="ascii")
+        assert watch.gemini([watch.Clip(video, 0, 10)], "Question")[1] == "I heard a chime."
+        url, headers, payload = api.call_args.args
+        assert url.endswith(":generateContent") and headers["x-goog-api-key"].startswith("offline-")
+        media = payload["contents"][0]["parts"][-1]["inlineData"]
+        assert media["mimeType"] == "video/mp4"
+        assert base64.b64decode(media["data"]) == video.read_bytes()
+
+    router_reply = {"model": model, "choices": [
+        {"finish_reason": "stop", "message": {"content": "I heard a chime."}},
+    ]}
+    balance = {"data": {"usage": 0}}
+    with patch.dict(os.environ, {"OPENROUTER_API_KEY": "offline-test"}), \
+            patch.object(watch, "ROUTER_BLOCK", work / "blocked"), \
+            patch.object(watch, "api", side_effect=[{"data": [offer]}, balance, router_reply, balance]) as api:
+        route, answer = watch.openrouter([watch.Clip(video, 0, 10)], "Question")
+        assert route == model and answer == "I heard a chime."
+        url, _, payload = api.call_args_list[2].args
+        assert url.endswith("/chat/completions")
+        assert payload["provider"]["allow_fallbacks"] is False
+        assert set(payload["provider"]["max_price"].values()) == {0}
+        data = payload["messages"][0]["content"][-1]["video_url"]["url"]
+        assert data.startswith("data:video/mp4;base64,") and base64.b64decode(data.split(",", 1)[1]) == video.read_bytes()
+
+
 def check_ytlock(tmp: Path) -> None:
     import ytlock
 
@@ -3554,10 +3626,13 @@ def check_librarian(tmp: Path) -> None:
     first = store.create("finding", dict(fields, claim="Start voice immediately"), "").name.split("-")[0]
     global_id = store.create("finding", dict(fields, claim="Keep a global rule", areas=["writing"], venture="all"),
                              "").name.split("-")[0]
+    ops_id = store.create("finding", dict(fields, claim="Guard the render", areas=["worker-ops"], venture="all"),
+                          "").name.split("-")[0]
     omitted = [store.create("finding", dict(fields, claim=f"Critical detail {i}"), "").name.split("-")[0]
                for i in range(12)]
     brief = "Write a five-line plan.\nDo not create production files."
-    not_relevant = f"Critical findings checked and not relevant: {global_id} (No customer-facing copy)\n"
+    not_relevant = (f"Critical findings checked and not relevant: {global_id} (No customer-facing copy), "
+                    f"{ops_id} (covered by worker preamble)\n")
     references = (
         "- [Reference clip](https://example.invalid/clip), 0:00-0:03, and "
         "[shot timeline](ventures/ai-youtube/refs/example/timeline.md#opening). "
@@ -3641,6 +3716,11 @@ def check_librarian(tmp: Path) -> None:
             assert stage[2] and brief in stage[3] and f"kb/packs/{run_id}.md" in stage[3]
             assert all(f"kb.py {command}" in stage[3] for command in ("search", "context", "critical", "related"))
             assert "Critical findings checked and not relevant:" in stage[3]
+            assert all(detail in stage[3] for detail in (
+                "at most three craft or customer", "putting relevant hinted areas first",
+                "applicable platform-rules and writing rules", "for ops or maintenance packs",
+                '"covered by worker preamble"', "target, then give any caveat",
+            ))
             assert stage[3].index("## Primary references to study first") < stage[3].index("## Rules that apply")
             assert worker.LIBRARIAN_MAKER_INSTRUCTION in stage[3]
             gap_send = 'python autarch/msg.py send principal "<lane/job>: kb gap - <question>; '
@@ -3659,6 +3739,7 @@ def check_librarian(tmp: Path) -> None:
             assert not main[2] and main[0].effort == "high"
             assert "WHAT AUTARCH ALREADY KNOWS (follow it)" in main[3] and pack.strip() in main[3], run.librarian_note
             assert all(f"[{ident}] (open) — Critical detail {i}" in main[3] for i, ident in enumerate(omitted))
+            assert f"[{ops_id}]" not in main[3]
             assert main[3].index("## Primary references") < main[3].index("Before making anything")
             assert main[3].index("Before making anything") < main[3].index(references)
             assert main[3].index(references) < main[3].index("## Rules that apply")
@@ -4271,6 +4352,116 @@ def check_pacing(tmp):
     assert "Claude 7-day over pace (44h early)" in pacing.notice(state, later)
 
 
+def check_release(tmp: Path) -> None:
+    import hashlib
+    from argparse import Namespace
+
+    import release
+    import worker
+
+    repo = tmp / "release-fixture"
+    repo.mkdir()
+    state = repo / "state"
+    state.mkdir()
+    artifact = repo / "test artifact.pdf"
+    artifact.write_bytes(b"first render")
+    sha256 = hashlib.sha256(b"first render").hexdigest()
+    report = repo / "critic.md"
+    output = io.StringIO()
+    finding = "The music could not be heard on the customer surface."
+    message_id = str(1 << 57)
+
+    def verdict(result, target=artifact):
+        return release.main(["verdict", str(target), "--result", result,
+                             "--critic-report", str(report), "--critic-run-id", "critic-sample",
+                             "--reference", "Rival demo", "--reference", "Previous catalogue",
+                             "--finding", finding])
+
+    def check():
+        return release.main(["check", str(artifact)])
+
+    def override(approval):
+        return release.main(["override", str(artifact), "--approval", approval,
+                             "--reason", "Kevin explicitly authorized these bytes.",
+                             "--finding", "Playback on a phone is still unverified."])
+
+    def save_owner_message(text, channel="chat"):
+        record = {"id": message_id, "channel": channel, "text": text}
+        (state / "inbox.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    with (patch.object(release, "STATE", state), patch.object(worker, "ROOT", repo),
+          patch.object(worker, "prepare_knowledge") as prepare,
+          patch.object(worker, "perform_pool", return_value=0) as pool, redirect_stdout(output)):
+        assert verdict("PASS") == 1  # A missing report cannot clear the gate.
+        report.write_text(finding, encoding="utf-8")
+        assert check() == 1 and sha256 in output.getvalue()
+        assert verdict("PASS") == 0 and check() == 0, output.getvalue()
+        decision = release.Decision(artifact)
+        row = decision.read("verdict")
+        assert row["sha256"] == sha256 and row["artifact"] == str(artifact.resolve())
+        assert row["critic_report"] == str(report.resolve()) and row["critic_run_id"] == "critic-sample"
+        assert row["date"] and row["references"] == ["Rival demo", "Previous catalogue"]
+
+        artifact.write_bytes(b"second render")
+        assert check() == 1
+        artifact.write_bytes(b"first render")
+        assert verdict("FAIL") == 0 and check() == 1 and "has a FAIL verdict" in output.getvalue()
+        assert verdict("CANNOT_JUDGE") == 0 and check() == 1
+        assert "has a CANNOT_JUDGE verdict" in output.getvalue()
+
+        brief = f"<!-- release: {artifact.name} -->\nUpload the PDF."
+        run = Mock()
+        assert worker.perform(Namespace(muse=False), brief, run) == 4
+        assert "REFUSED (release gate)" in output.getvalue()
+        assert worker.perform(Namespace(muse=True), "<!-- release: -->", run) == 4
+        prepare.assert_not_called()
+        pool.assert_not_called()
+
+        assert override(message_id) == 1
+        save_owner_message("Yes, proceed.")
+        assert override(message_id) == 1
+        save_owner_message(f"Override release {'0' * 64}")
+        assert override(message_id) == 1
+        save_owner_message(f"Override release {sha256}")
+        assert override(message_id) == 0 and check() == 0
+        row = decision.read("override")
+        assert row["approval"] == row["owner_message_id"] == message_id and row["reason"]
+        assert row["open_findings"] == [finding, "Playback on a phone is still unverified."]
+        assert "WARNING: owner override" in output.getvalue()
+
+        assert worker.perform(Namespace(muse=False), brief + "\n<!-- release: missing.pdf -->", run) == 4
+        pool.assert_not_called()
+        assert worker.perform(Namespace(muse=False), brief, run) == 0
+        pool.assert_called_once()
+        artifact.write_bytes(b"second render")
+        assert check() == 1
+        artifact.write_bytes(b"first render")
+
+        # A later verdict reopens the gate. An approved decision must cite the override and have an owner reply.
+        assert verdict("FAIL") == 0 and check() == 1
+        approval_id = "A-test"
+        record = {"id": approval_id, "state": "approved", "text": f"Override release {sha256}"}
+        (state / "approvals.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+        assert override(approval_id) == 1
+        save_owner_message(release.APPROVED_REPLY + "Approved.", f"approval {approval_id}")
+        assert override(approval_id) == 0 and check() == 0
+
+        package = repo / "listing"
+        package.mkdir()
+        page = package / "copy.md"
+        page.write_text("Listing copy", encoding="utf-8")
+        assert verdict("PASS", package) == 0
+        assert release.main(["check", str(package)]) == 0
+        original = release.artifact_hash(package)
+        page.rename(package / "description.md")
+        assert release.artifact_hash(package) != original
+        page = package / "description.md"
+        page.rename(package / "copy.md")
+        assert release.artifact_hash(package) == original
+        (package / "empty").mkdir()
+        assert release.main(["check", str(package)]) == 1
+
+
 def main() -> int:
     import discord
 
@@ -4313,6 +4504,7 @@ def run_checks(tmp: Path, *, require_clean: bool) -> list[str]:
             problems.append("could not verify clean committed code:\n" + (status.stdout or status.stderr).strip())
     if not problems:
         try:
+            check_release(tmp)
             check_tell_parser(tmp)
             check_tell_attachments(tmp)
             check_kb(tmp)
@@ -4320,6 +4512,7 @@ def run_checks(tmp: Path, *, require_clean: bool) -> list[str]:
             check_handoff_restart(tmp)
             check_maintenance_warnings(tmp)
             check_ytlock(tmp)
+            check_watch(tmp)
             check_archive(tmp)
             check_muse(tmp)
             check_muse_pool(tmp)

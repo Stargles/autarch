@@ -43,6 +43,7 @@ Workers queue until there is memory above guard.min_free_mb and headroom for the
 A heavy worker's `memguard.py run --heavy` steps share its slot and cap. Cap hits go into the report and guard.log.
 Browser work queues for guard.max_browser slots (keep this at 1 for the shared Edge profile).
 Pass --browser or include <!-- browser --> in the brief; browser-related words do not count.
+Mark each upload or release artifact with <!-- release: repo-relative path --> (absolute paths also work).
 Browser jobs need guard.browser_admit_mb of headroom above the floor and reservations.
 Their cap defaults to guard.browser_job_memory_mb unless --cap-mb overrides it.
 Long tasks: run it with the Bash tool's run_in_background and a description starting
@@ -91,12 +92,14 @@ import memguard  # noqa: E402
 import msg as worker_mail  # noqa: E402
 import muse  # noqa: E402
 import nowindow  # noqa: E402
+import release  # noqa: E402
 import scheduler  # noqa: E402
 from clock import fmt_local  # noqa: E402
 from msg import RUN_ID_ENV  # noqa: E402
 from state_io import atomic_write  # noqa: E402
 
 BROWSER_MARKER = re.compile(r"<!--\s*browser\s*-->", re.I)
+RELEASE_MARKER = re.compile(r"<!--[ \t]*release[ \t]*:[ \t]*", re.I)
 DEFAULT_STOP_AT_USED = 95.0   # config.json codex.stop_at_used_percent overrides it (Kevin 2026-12-06: 100)
 OPENROUTER = "https://openrouter.ai/api/v1"
 OR_BLOCK = STATE / "openrouter.blocked"   # written if OpenRouter spend ever rises; Kevin removes it
@@ -153,6 +156,7 @@ with `python ops/browser/autarch_browser.py stop` or by closing its pages, never
 msedge (force-killing leaves ghost windows in Alt+Tab), stop every process you
 started, and delete your scratch files. Verify load-bearing facts against primary sources. Finish with a short plain report: what you did, which files you changed or
 created, and anything you could not verify.
+For publishing jobs, verify that `python autarch/release.py check <artifact>` passes before any public or scheduled action.
 Customer-facing text (listings, pages, guides, posts, emails, video scripts) follows docs/WRITING.md (no AI-sounding phrasing); check your text against its banned list before you finish.
 If you put anything live or start an open loop outside this repo (a new account, channel, listing, page, post, comment, submission for review, message awaiting a reply), add or update its row in ops/WATCHLIST.md before you finish (follow that file's format), and say so in your report.
 A very long job may stop at a clean point instead of running out of room. If you do, end your final report with a line `HANDOFF NOTE` followed by what is done, what is left and which files you touched; one continuation worker will pick it up from there. If the job is nearly finished, just finish it.
@@ -996,8 +1000,10 @@ Check autarch/state/wrapup/ALL and autarch/state/wrapup/{run_id} between steps. 
 start nothing new. The KB search commands may refresh their disposable local index.
 
 Area hints: {", ".join(hints) or "(none; infer the areas from the brief and search)"}
-Read kb/README.md. Run `python -B autarch/kb.py context --area AREA --task "short task summary"`
-for the hinted areas (repeat --area). If there are no hints, pick the areas and run context for them.
+Read kb/README.md. For making and critic jobs, center the pack on at most three craft or customer
+areas, putting relevant hinted areas first. Add another area only if a specific finding changes
+what this job should make or test. Run `python -B autarch/kb.py context --area AREA --task "short task summary"`
+for the selected areas (repeat --area). For other jobs, use the hinted areas or infer them from the brief.
 Run `python -B autarch/kb.py search` with several distinct queries drawn from the brief. Open the
 findings, sources, style bibles and legacy sections that matter. Use the evidence, not just search
 snippets. For each group of findings you select, run `python -B autarch/kb.py related ID [ID ...]`
@@ -1013,15 +1019,16 @@ the same lane. Check venture CRITIC and NOTES files, research post-mortems and K
 `python -B autarch/kb.py search "craft weakness" --type style` using the specific weakness it found.
 Search across ventures and models, including channels or sellers outside the brief's references.
 
-For every area the job touches, run `python -B autarch/kb.py critical --area AREA` (repeat --area).
-Read every result. This includes every critical finding in the job's areas and global critical
-findings in platform-rules, writing or worker-ops with venture all. Cite relevant findings as
-[F####] in the pack and list any out-of-scope results on the final line described below.
-Keep any other critical finding that bears on the brief. Flag refuted or superseded claims as such.
-Autarch adds any omitted critical findings as one-line summaries when it loads the pack.
+Run `python -B autarch/kb.py critical --area AREA` for the selected areas and any remaining hints
+(repeat --area). The command also returns global criticals. Cite relevant critical findings as
+[F####], including applicable platform-rules and writing rules. Reserve worker-ops and infrastructure
+criticals for ops or maintenance packs. For making and critic jobs, list any such critical IDs returned
+by the command only on the final coverage line, with "covered by worker preamble" as the reason,
+so the loader does not add them back as rules. List other out-of-scope results there too.
+Flag refuted or superseded claims as such. Autarch adds uncovered criticals when it loads the pack.
 
 Write one UTF-8 Markdown pack under 10 KB. Make its first line `Areas: area-one, area-two` with
-the real area slugs you used (include the hints). Then use these headings:
+the selected area slugs in priority order. Then use these headings:
 
 ## {LIBRARIAN_REFERENCES}
 Copy this maker instruction exactly as the first paragraph:
@@ -1044,8 +1051,9 @@ a section, page, or timestamp), the technique, and why trying it could address t
 If no relevant critique or usable example is available, name that gap briefly.
 
 ## {LIBRARIAN_RULES}
-Only after the references, give each distilled rule its own finding citation, e.g. [F0001].
-Do not invent IDs.
+Only after the references, state each rule in one sentence: lead with the intent and a concrete
+target, then give any caveat that changes how to apply it. End with its finding citation, e.g.
+[F0001]. Do not invent IDs.
 ## Numbers and examples to aim for
 Give measured benchmarks with their caveats, distinguishing examples from proven results.
 ## Bar to beat
@@ -1676,6 +1684,17 @@ def main() -> int:
 
 
 def perform(a, brief: str, run: WorkerRun) -> int:
+    for marker in RELEASE_MARKER.finditer(brief):
+        path = re.match(r"([^\r\n]*?)-->", brief[marker.end():])
+        if not path or not path[1].strip():
+            print("REFUSED (release gate): use <!-- release: artifact path --> with a file or folder.")
+            return 4
+        ok, message = release.check(ROOT / path[1].strip())
+        if not ok:
+            print(f"REFUSED (release gate): {message}")
+            return 4
+        if message.startswith("WARNING:"):
+            print(message)
     if getattr(a, "muse", False):
         return run_muse(a, brief, run)  # Never inject the local preamble, KB, or automatic continuations.
     prepare_knowledge(a, brief, run)
