@@ -3010,6 +3010,7 @@ def check_kb(tmp: Path) -> None:
 
 def check_maintenance_warnings(tmp: Path) -> None:
     import health
+    import kb
     import kb_sleep
 
     state = tmp / "maintenance-warnings"
@@ -3035,6 +3036,25 @@ def check_maintenance_warnings(tmp: Path) -> None:
     assert kb_sleep.overdue_warning(state, settings, at=at + timedelta(hours=25)) is None
     late = at + timedelta(hours=27)
     assert "overdue by more" in kb_sleep.overdue_warning(state, settings, at=late)
+
+    root = tmp / "owner-inbox"
+    store = kb.KB(root)
+    inbox = store.kb / "inbox"
+    inbox.mkdir(parents=True)
+    today = date.today()
+    stale = inbox / f"owner-{today - timedelta(days=3)}.md"
+    fresh = inbox / f"owner-{today - timedelta(days=2)}.md"
+    for path in (stale, fresh, inbox / "owner-2026-02-30.md", inbox / "owner-not-dated.md"):
+        path.write_text("Temporary owner feedback.", encoding="utf-8")
+    warning = f"{store.path(stale)}: unprocessed owner feedback over 2 days old"
+    report = store.lint()
+    assert report.stale_owner_inbox == report.warnings == [warning], report.warnings
+    assert "1 stale owner inbox files" in report.summary()
+    with patch.object(health, "HERE", root / "autarch"):
+        assert warning in list(health.kb_notes(store.state))
+        stale.unlink()
+        assert not store.lint().stale_owner_inbox
+        assert any("0 stale owner inbox files" in line for line in health.kb_notes(store.state))
     kb_sleep.write(state, state / kb_sleep.NO_CHANGES, late.isoformat())
     assert kb_sleep.overdue_warning(state, settings, at=late) is None
 

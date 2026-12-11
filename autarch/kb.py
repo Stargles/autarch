@@ -27,8 +27,8 @@ GLOBAL_AREAS = {"platform-rules", "writing", "worker-ops"}
 PACK_LIMIT_BYTES = 14 * 1024
 FINDING_CITATION = re.compile(r"\[(F[0-9]{4,}(?:\s*,\s*F[0-9]{4,})*)\]")
 VENTURES = ("ai-youtube", "quote-kit", "puzzles", "kdp", "all")
-SOURCE_TYPES = ("video", "channel", "article", "doc", "experiment")
-STRENGTHS = ("anecdote", "several-sources", "our-data")
+SOURCE_TYPES = ("video", "channel", "article", "doc", "experiment", "owner-feedback")
+STRENGTHS = ("anecdote", "several-sources", "our-data", "owner-judgement")
 STATUSES = ("open", "adopted", "refuted", "superseded")
 FOLDERS = {"finding": "findings", "source": "sources", "playbook": "playbooks", "style": "styles"}
 LIMITS = {"playbook": 8, "style": 10, "finding": 4, "source": 12}
@@ -711,6 +711,13 @@ class KB:
         known = {}
         report = LintReport()
         report.packs = sum(p.is_file() and not p.is_symlink() for p in (self.kb / "packs").glob("*.md"))
+        owner_cutoff = (date.today() - timedelta(days=2)).isoformat()
+        for path in sorted((self.kb / "inbox").glob("owner-*.md")):
+            day = path.stem.removeprefix("owner-")
+            if valid_date(day) and day < owner_cutoff and not path.is_symlink() and path.is_file():
+                warning = f"{self.path(path)}: unprocessed owner feedback over 2 days old"
+                report.stale_owner_inbox.append(warning)
+                report.add(warning)
         for note in notes:
             if note.id and note.kind in {"finding", "source"}:
                 if note.id in known:
@@ -926,6 +933,7 @@ def duplicate_pairs(notes):
 class LintReport:
     def __init__(self):
         self.warnings, self.backlog = [], Counter()
+        self.stale_owner_inbox = []
         self.source_duplicates = self.finding_duplicates = self.contradictions = self.packs = 0
 
     def add(self, warning):
@@ -937,7 +945,7 @@ class LintReport:
                 f"{self.source_duplicates} duplicate source pairs | "
                 f"{self.finding_duplicates} likely duplicate finding pairs | "
                 f"{self.contradictions} unresolved contradictions | "
-                f"{self.packs} packs")
+                f"{self.packs} packs | {len(self.stale_owner_inbox)} stale owner inbox files")
 
 
 class Budget:

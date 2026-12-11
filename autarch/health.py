@@ -572,7 +572,9 @@ def kb_notes(state):
     try:
         from kb import KB
         kb = KB(HERE.parent, state=state)
-        yield kb.lint().summary()
+        report = kb.lint()
+        yield report.summary()
+        yield from report.stale_owner_inbox
         count = sum(note.critical for note in kb.unread())
         if count:
             yield f"{count} new critical kb findings: python autarch/kb.py digest"
