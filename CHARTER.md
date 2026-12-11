@@ -134,6 +134,10 @@ one in December 2026, the change is noted.
     before acting; model confidence is not calibrated to business risk.
 19. No fact that matters may live only in a context window: keep STATE.md, venture READMEs and
     the journal current.
+19a. **Check the knowledge base before you decide** (Kevin, 2026-12-11: "the single most important
+    rule we have made today ... is to check the database when you make a decision. You can put that
+    on the charter"). Search `kb/` (`python autarch/kb.py search`) before answering Kevin or making a
+    decision, and give every maker the librarian's pack of what we already know.
 20. A blocker that needs Kevin pauses only the action that depends on it, never the mission:
     continue other useful work, and look for a route around it you can do yourself. Silence is
     not approval.
