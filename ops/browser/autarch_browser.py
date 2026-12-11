@@ -12,12 +12,14 @@ Commands:
                                                             # CDP, asks Edge to close, waits up to 10 s, and
                                                             # only then force-kills msedge.exe processes that
                                                             # carry Autarch's profile path (never Kevin's Edge).
+                                                            # With a hold, closes only unheld pages.
                                                             # Always use this, never taskkill, so Windows keeps
                                                             # no ghost tabs in Alt+Tab.
     python ops/browser/autarch_browser.py goto URL [--shot out.png] [--text]
     python ops/browser/autarch_browser.py shot out.png
     python ops/browser/autarch_browser.py tabs              # list open pages (HTTP only, never hangs)
     python ops/browser/autarch_browser.py close-others [--keep N]   # close all but the N most recent pages
+    python ops/browser/autarch_browser.py handoff URL --task-id APPROVAL_ID
     python ops/browser/autarch_browser.py setup-google    # one-time human setup (see below)
 
 Start visible for real sites; Reddit and others block headless Edge. Headless only for local or example pages.
@@ -25,6 +27,11 @@ Headless is opt-in: `start --headless` or environment variable AUTARCH_BROWSER_H
 
 Visible-launch memory tuning can be disabled on a fresh launch with --no-memory-tuning or
 AUTARCH_BROWSER_NO_MEMORY_TUNING=1 (also works when page() starts Edge).
+
+For a hands-on step, post a tell.py approval --task (no --keep-url needed), then queue its URL with
+handoff and clean up your own pages normally. The runner reopens the URL visibly after the browser
+worker releases its slot. The dedicated profile keeps saved cookies, but a reopened URL cannot
+restore the old tab's form data, in-memory state, or a link the site has expired or consumed.
 
 In scripts:
     from autarch_browser import page
@@ -44,14 +51,112 @@ import subprocess
 import sys
 import time
 import urllib.request
+import uuid
 from pathlib import Path
+from typing import Callable
+from urllib.parse import urlsplit
 
+AUTARCH = Path(__file__).resolve().parents[2] / "autarch"
+STATE = AUTARCH / "state"
 EDGE = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
 SECRETS = Path.home() / ".autarch-secrets"
 PROFILE = SECRETS / "edge-profile"
 ACCOUNT_FILE = SECRETS / "google-account.json"
 PORT = 9333
 CDP = f"http://127.0.0.1:{PORT}"
+HANDOFF_DIR = "browser-handoffs"
+HANDOFF_TTL = 24 * 3600
+TASK_ID = re.compile(r"A[0-9]{8}-[0-9]{6}(?:-[0-9]+)?")
+CLOSED_APPROVALS = {"approved", "denied", "withdrawn", "done"}
+
+
+def browser_approvals() -> dict[str, dict]:
+    """Read tell.py's ledger without printing approval text or URLs."""
+    try:
+        lines = (STATE / "approvals.jsonl").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return {}
+    records = {}
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # tell.py may be appending or rewriting the ledger
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            records[row["id"]] = row
+    return records
+
+
+def _handoff_url(url: str) -> bool:
+    if not isinstance(url, str) or re.search(r"[\x00-\x20\x7f]", url):
+        return False
+    try:
+        parts = urlsplit(url)
+        return parts.scheme in ("https", "http") and bool(parts.hostname) and parts.username is None
+    except ValueError:
+        return False
+
+
+def _write_handoff(path: Path, record: dict) -> None:
+    if str(AUTARCH) not in sys.path:
+        sys.path.insert(0, str(AUTARCH))
+    from state_io import atomic_write
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(path, json.dumps(record), STATE / "tmp")
+
+
+def queue_handoff(url: str, task_id: str) -> None:
+    """Publish an atomic request without connecting to or starting Edge."""
+    if not _handoff_url(url):
+        raise ValueError("handoff requires an HTTP(S) URL without embedded credentials")
+    if not TASK_ID.fullmatch(task_id):
+        raise ValueError("handoff requires the ID from tell.py approval --task")
+    task = browser_approvals().get(task_id, {})
+    if (task.get("kind"), task.get("state")) != ("task", "pending"):
+        raise ValueError("handoff requires a pending tell.py approval --task")
+    _write_handoff(STATE / HANDOFF_DIR / f"{uuid.uuid4().hex}.json",
+                   {"url": url, "task_id": task_id, "at": time.time()})
+
+
+def browser_handoffs(approvals: dict[str, dict], *, now: float | None = None,
+                     prune: bool = False) -> list[tuple[Path, dict]]:
+    """Active requests and holds. Only the runner prunes; a missing ledger row isn't a decision."""
+    now = time.time() if now is None else now
+    records = []
+    try:
+        paths = sorted((STATE / HANDOFF_DIR).iterdir())
+    except FileNotFoundError:
+        return records
+    for path in paths:
+        if path.suffix != ".json":
+            continue
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            row = None
+        valid = (isinstance(row, dict) and isinstance(row.get("task_id"), str)
+                 and TASK_ID.fullmatch(row["task_id"])
+                 and type(row.get("at")) in (int, float) and -300 <= now - row["at"] < HANDOFF_TTL
+                 and ("target_id" not in row and _handoff_url(row.get("url"))
+                      or isinstance(row.get("target_id"), str)
+                      and re.fullmatch(r"[0-9a-fA-F]{32}", row["target_id"])))
+        if valid and approvals.get(row["task_id"], {}).get("state") not in CLOSED_APPROVALS:
+            records.append((path, row))
+        elif prune:
+            path.unlink(missing_ok=True)
+    return records
+
+
+def owner_target_ids() -> set[str]:
+    return {row["target_id"] for _, row in browser_handoffs(browser_approvals()) if "target_id" in row}
+
+
+def hold_handoff(path: Path, request: dict, target_id: str) -> None:
+    # No longer need the URL once the tab is open. Keep the exact target through redirects.
+    _write_handoff(path, {"task_id": request["task_id"], "at": request["at"], "target_id": target_id})
 
 
 def running() -> bool:
@@ -84,14 +189,24 @@ def tabs() -> list[dict]:
 
 
 def close_others(keep: int = 1) -> int:
-    """Close page targets over HTTP until `keep` remain (the most recently used ones stay).
+    """Close page targets over HTTP except owner-held tabs and the `keep` most recent other tabs.
     Playwright's connect_over_cdp attaches to every page/worker/iframe target, so attach time grows
     with the number of open pages and eventually times out; leftover worker pages cause that."""
+    held = owner_target_ids()
+    other = [t for t in tabs() if t["id"] not in held]
+    return close_targets(other[max(keep, 1):])
+
+
+def close_targets(targets: list[dict]) -> int:
+    """Close selected, unheld pages. Recheck ownership before closing."""
+    held = owner_target_ids()
     closed = 0
-    for t in tabs()[max(keep, 1):]:
-        with contextlib.suppress(OSError):
-            urllib.request.urlopen(f"{CDP}/json/close/{t['id']}", timeout=5).read()
-            closed += 1
+    for t in targets:
+        if t["id"] not in held:
+            with contextlib.suppress(OSError):
+                with urllib.request.urlopen(f"{CDP}/json/close/{t['id']}", timeout=3) as response:
+                    response.read()
+                closed += 1
     return closed
 
 
@@ -115,7 +230,12 @@ def _connect(pw):
              "Run `python ops/browser/autarch_browser.py stop` and start again.")
 
 
-def start(urls: list[str] | None = None, headless: bool = False, *, standard_memory: bool = False) -> None:
+class HandoffDeferred(Exception):
+    """No suitable visible browser is ready for the runner to attach to yet."""
+
+
+def start(urls: list[str] | None = None, headless: bool = False, *, standard_memory: bool = False,
+          recover: bool = True) -> None:
     if running():
         if urls:
             with page() as p:
@@ -124,10 +244,16 @@ def start(urls: list[str] | None = None, headless: bool = False, *, standard_mem
     # No debugging port, but an Autarch-profile Edge may still be alive (exiting after a stop, or
     # started without the port). A new msedge.exe would hand its launch to that process and exit,
     # so no port would ever open. Wait for it to go, then force-kill (Autarch's profile only).
-    deadline = time.time() + 8
-    while _profile_pids() and time.time() < deadline:
-        time.sleep(0.5)
     leftovers = _profile_pids()
+    if leftovers and (not recover or owner_target_ids()):
+        raise HandoffDeferred("Autarch's existing profile process is not ready")
+    if leftovers:
+        deadline = time.time() + 8
+        while leftovers and time.time() < deadline:
+            time.sleep(0.5)
+            leftovers = _profile_pids()
+    if leftovers and owner_target_ids():
+        raise HandoffDeferred("Autarch's existing profile has an owner hold")
     if leftovers:
         print(f"Killing {len(leftovers)} leftover Autarch-profile Edge process(es) that hold the profile")
         for pid in leftovers:
@@ -189,16 +315,17 @@ def stop() -> None:
 
     1. Close every page over CDP (/json/close/<id>), 2. ask the browser to close (CDP Browser.close),
     3. wait up to QUIT_WAIT seconds, 4. only then force-kill, and only msedge.exe processes whose
-    command line contains Autarch's profile path. Safe to call when nothing is running."""
+    command line contains Autarch's profile path. With an active hold, only close unheld pages.
+    Safe to call when nothing is running."""
+    if owner_target_ids():
+        # Don't close or kill the browser while a handoff is active, even if CDP
+        # isn't answering. Workers can still clean up their own pages.
+        close_targets(tabs())
+        return
     if running():
-        try:
-            with urllib.request.urlopen(f"{CDP}/json/list", timeout=3) as r:
-                targets = [t for t in json.loads(r.read()) if t.get("type") == "page"]
-        except (OSError, ValueError):
-            targets = []
-        for t in targets:
-            with contextlib.suppress(OSError):
-                urllib.request.urlopen(f"{CDP}/json/close/{t['id']}", timeout=3).read()
+        close_targets(tabs())
+        if owner_target_ids():
+            return
         if running():   # closing the last window may already have ended the browser
             with contextlib.suppress(Exception):
                 from playwright.sync_api import sync_playwright
@@ -213,11 +340,57 @@ def stop() -> None:
             return
         time.sleep(0.5)
     pids = _profile_pids()
-    if pids:
+    if pids and not owner_target_ids():
         print(f"Edge did not exit in {QUIT_WAIT:.0f}s; force-killing {len(pids)} Autarch-profile process(es)")
         for pid in pids:
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _target_id(context, pg) -> str:
+    session = context.new_cdp_session(pg)
+    try:
+        return session.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+    finally:
+        session.detach()
+
+
+def open_owner_tab(url: str, hold: Callable[[str], None]) -> None:
+    """Runner only, with the browser slots reserved. Only open a tab in Edge outside a job."""
+    import memguard
+    from playwright.sync_api import sync_playwright
+
+    def outside_job(pid: int) -> bool:
+        born = memguard.live_birth(pid)
+        return born is not None and memguard.in_any_job(pid, born) is False
+
+    if not outside_job(os.getpid()):
+        raise HandoffDeferred("runner is inside a job or its membership is unreadable")
+    start(headless=False, recover=False)
+    with sync_playwright() as pw:
+        browser = pw.chromium.connect_over_cdp(CDP, timeout=5000)
+        session = browser.new_browser_cdp_session()
+        processes = session.send("SystemInfo.getProcessInfo")["processInfo"]
+        pid = next((p["id"] for p in processes if p["type"] == "browser"), None)
+        if pid is None or not outside_job(pid):
+            raise HandoffDeferred("Edge is inside a job or its membership is unreadable")
+        if "HeadlessChrome" in session.send("Browser.getVersion")["userAgent"]:
+            if not owner_target_ids():
+                # Shut down only a verified headless browser, gracefully. Retry
+                # on the next runner poll once its dedicated profile is free.
+                with contextlib.suppress(Exception):
+                    session.send("Browser.close")
+            raise HandoffDeferred("waiting for a visible Edge instance")
+        context = browser.contexts[0]
+        pg = context.new_page()
+        try:
+            pg.goto(url, wait_until="commit", timeout=10000)
+            pg.bring_to_front()
+            hold(_target_id(context, pg))
+        except Exception:
+            with contextlib.suppress(Exception):
+                pg.close()
+            raise
 
 
 @contextlib.contextmanager
@@ -233,7 +406,10 @@ def page(new: bool = False):
     with sync_playwright() as pw:
         browser = _connect(pw)
         context = browser.contexts[0]
-        pg = context.new_page() if new or not context.pages else context.pages[0]
+        held = owner_target_ids()
+        pg = None if new else next((p for p in context.pages if not held or _target_id(context, p) not in held), None)
+        if pg is None:
+            pg = context.new_page()
         try:
             yield pg
         finally:
@@ -284,6 +460,9 @@ def main() -> None:
     sub.add_parser("tabs", help="list open pages (plain HTTP, works even when attaching hangs)")
     co = sub.add_parser("close-others", help="close all but the N most recently used pages")
     co.add_argument("--keep", type=int, default=1)
+    ho = sub.add_parser("handoff", help="queue a visible tab for Kevin without starting Edge in this process")
+    ho.add_argument("url")
+    ho.add_argument("--task-id", required=True)
     sub.add_parser("setup-google")
     a = ap.parse_args()
 
@@ -294,7 +473,10 @@ def main() -> None:
         print("running" if running() else "not running")
     elif a.cmd in ("stop", "quit"):
         stop()
-        print("Edge stopped" if not running() else "Edge still running")
+        if owner_target_ids():
+            print("Owner-held tabs were kept open")
+        else:
+            print("Edge stopped" if not running() else "Edge still running")
     elif a.cmd == "goto":
         with page() as p:
             p.goto(a.url, wait_until="domcontentloaded")
@@ -312,6 +494,14 @@ def main() -> None:
         print(f"{len(tabs())} page(s)")
     elif a.cmd == "close-others":
         print(f"closed {close_others(a.keep)} page(s); {len(tabs())} left")
+    elif a.cmd == "handoff":
+        try:
+            queue_handoff(a.url, a.task_id)
+        except ValueError as e:
+            ho.error(str(e))
+        except OSError:
+            ho.error("could not read or write the handoff state")
+        print(f"Queued browser handoff for {a.task_id}. The runner will reopen it after the browser worker exits.")
     elif a.cmd == "setup-google":
         setup_google()
 

@@ -2472,6 +2472,153 @@ def check_browser_slots(tmp: Path) -> None:
                 run.cleanup()
 
 
+def check_browser_handoffs(tmp: Path) -> None:
+    import housekeeping
+    import memguard
+    import run
+    import tell
+    import worker
+
+    browser = run._browser_helper()
+    state = tmp / "browser-handoff"
+    state.mkdir()
+    queue = state / browser.HANDOFF_DIR
+    ledger = state / "approvals.jsonl"
+    aid, other_aid = "A20261210-210500", "A20261210-210501-2"
+    approvals = [{"id": a, "kind": "task", "state": "pending", "at": run.iso()} for a in (aid, other_aid)]
+    ledger.write_text("".join(json.dumps(row) + "\n" for row in approvals), encoding="utf-8")
+    url = "https://checkout.example.invalid/session?ticket=test"
+    held, blank, old = ("1" * 32, "2" * 32, "3" * 32)
+    pages = [{"id": blank, "url": "about:blank"}, {"id": old, "url": "https://example.invalid"},
+             {"id": held, "url": "https://payment.example.invalid/redirected"}]
+
+    def fake_open(requested_url, hold):
+        assert requested_url == url
+        assert len(memguard.BrowserLock.holder(state, 2)) == 2, "runner must reserve every browser slot"
+        hold(held)
+
+    with (patch.object(run, "STATE", state), patch.object(run, "STOP", tmp / "browser-STOP"),
+          patch.object(run, "log"), patch.object(browser, "STATE", state), patch.object(tell, "STATE", state),
+          patch.object(memguard, "settings", return_value={"max_browser": 2}),
+          patch.object(browser, "start", side_effect=AssertionError("must not start Edge")),
+          patch.object(browser, "running", side_effect=AssertionError("must not query Edge")),
+          patch.object(browser, "open_owner_tab", side_effect=fake_open) as open_tab,
+          patch.object(sys, "argv", ["autarch_browser.py", "handoff", url, "--task-id", aid]),
+          redirect_stdout(io.StringIO()) as output):
+        browser.main()
+        assert aid in output.getvalue() and url not in output.getvalue()
+        path, = queue.glob("*.json")
+        request = json.loads(path.read_text(encoding="utf-8"))
+        assert request["url"] == url and request["task_id"] == aid and isinstance(request["at"], float)
+        assert not list((state / "tmp").iterdir())
+        open_tab.assert_not_called()
+        for invalid_url, invalid_id in (("file:///test", aid), ("https://user:pw@example.invalid", aid),
+                                        (url, "../invalid"), (url, "A20261210-210509")):
+            try:
+                browser.queue_handoff(invalid_url, invalid_id)
+            except ValueError:
+                pass
+            else:
+                assert False, "invalid request was accepted"
+
+        busy = memguard.BrowserLock(state, 2)
+        busy.acquire({"pid": os.getpid(), "born": memguard.live_birth(os.getpid()), "title": "worker"})
+        try:
+            assert run.process_browser_handoffs()
+            open_tab.assert_not_called()
+        finally:
+            busy.release()
+        assert not memguard.BrowserLock.holder(state, 2), "partial runner reservation leaked"
+
+        bad = queue / "bad.json"
+        bad.write_text("{malformed", encoding="utf-8")
+        open_tab.side_effect = browser.HandoffDeferred
+        assert run.process_browser_handoffs()
+        assert path.exists() and not bad.exists(), "only a valid deferred request is retained"
+        open_tab.side_effect = fake_open
+        open_tab.reset_mock()
+        browser.queue_handoff(url, aid)
+        assert run.process_browser_handoffs()
+        open_tab.assert_called_once()
+        held_path, = queue.glob("*.json")
+        record = json.loads(held_path.read_text(encoding="utf-8"))
+        assert record == {"task_id": aid, "at": record["at"], "target_id": held}
+        assert run.process_browser_handoffs()
+        open_tab.assert_called_once()
+
+        # Don't close a redirected owner tab, even if it's the oldest.
+        with (patch.object(browser, "tabs", return_value=pages),
+              patch.object(browser.urllib.request, "urlopen", return_value=nullcontext(Mock())) as cdp,
+              patch.object(worker, "active_workers", return_value=[{"pid": 1}]) as active,
+              patch.object(housekeeping, "tidy_browser", return_value=7) as legacy):
+            # A separate pending task still gets the legacy fresh-task safety rule.
+            assert run.tidy_browser() == 0
+            active.return_value = []
+            assert run.tidy_browser() == 0
+            cdp.assert_not_called()
+            assert tell.decide([other_aid, "withdrawn"]) == 0
+            assert run.tidy_browser() == 1
+            assert cdp.call_args.args[0].endswith(old)
+            cdp.reset_mock()
+            assert browser.close_others() == 1
+            assert cdp.call_args.args[0].endswith(old)
+            cdp.reset_mock()
+            browser.stop()
+            assert [c.args[0].rsplit("/", 1)[-1] for c in cdp.call_args_list] == [blank, old]
+            legacy.assert_not_called()
+
+            assert browser.owner_target_ids() == {held}
+            assert browser.browser_handoffs({}, now=record["at"] + browser.HANDOFF_TTL - 1)
+            assert not browser.browser_handoffs({}, now=record["at"] + browser.HANDOFF_TTL)
+            assert tell.decide([aid, "done"]) == 0
+            assert not browser.owner_target_ids()
+            assert run.tidy_browser() == 7
+            assert run.process_browser_handoffs() and not list(queue.iterdir())
+
+
+def check_open_owner_tab() -> None:
+    import memguard
+    import run
+
+    browser = run._browser_helper()
+    pw, edge, session, context, page = (Mock() for _ in range(5))
+    pw.chromium.connect_over_cdp.return_value = edge
+    edge.new_browser_cdp_session.return_value = session
+    edge.contexts = [context]
+    context.new_page.return_value = page
+    context.new_cdp_session.return_value.send.return_value = {"targetInfo": {"targetId": "9" * 32}}
+    session.send.side_effect = {"SystemInfo.getProcessInfo": {"processInfo": [{"type": "browser", "id": 123}]},
+                                "Browser.getVersion": {"userAgent": "Chrome"}}.__getitem__
+    endpoint = Mock(sync_playwright=lambda: nullcontext(pw))
+    hold = Mock()
+    url = "https://example.invalid/owner"
+    with (patch.dict(sys.modules, {"playwright.sync_api": endpoint}),
+          patch.object(memguard, "live_birth", return_value=1),
+          patch.object(memguard, "in_any_job", side_effect=[False, True, False, False]),
+          patch.object(browser, "start") as start):
+        try:
+            browser.open_owner_tab(url, hold)
+        except browser.HandoffDeferred:
+            pass
+        else:
+            assert False, "attached to a worker-owned Edge for handoff"
+        context.new_page.assert_not_called()
+        hold.assert_not_called()
+        browser.open_owner_tab(url, hold)
+        start.assert_called_with(headless=False, recover=False)
+        page.goto.assert_called_once_with(url, wait_until="commit", timeout=10000)
+        page.bring_to_front.assert_called_once()
+        hold.assert_called_once_with("9" * 32)
+        page.close.assert_not_called()
+        other = Mock()
+        context.pages = [page, other]
+        with (patch.object(browser, "running", return_value=True), patch.object(browser, "tabs", return_value=[]),
+              patch.object(browser, "owner_target_ids", return_value={"9" * 32}),
+              patch.object(browser, "_target_id", side_effect=["9" * 32, "8" * 32])):
+            with browser.page() as work_page:
+                assert work_page is other, "worker must not borrow the owner page"
+
+
 def check_opencode_retry() -> bool:
     """Transient-network classifier and the 100-character thread-name limit."""
     sys.path.insert(0, str(HERE))
@@ -3292,6 +3439,8 @@ def main() -> int:
             with redirect_stdout(io.StringIO()):
                 check_scheduler(tmp)
             check_browser_slots(tmp)
+            check_browser_handoffs(tmp)
+            check_open_owner_tab()
             check_public_sync(tmp)
             check_windowless_guard(tmp)
             check_nowindow(tmp)

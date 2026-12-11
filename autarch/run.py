@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -102,6 +103,84 @@ def notify(role: str, text: str) -> None:
         discord.post(role, text)
     except Exception as e:  # Discord trouble must never stop the principal
         log(f"discord post failed: {e}")
+
+
+def _browser_helper():
+    folder = str(ROOT / "ops" / "browser")
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    import autarch_browser
+    return autarch_browser
+
+
+def process_browser_handoffs() -> bool:
+    """Open queued owner tabs from the runner. False backs off on unexpected failures."""
+    if not (STATE / "browser-handoffs").is_dir():
+        return True
+    browser = _browser_helper()
+    approvals = browser.browser_approvals()
+    records = browser.browser_handoffs(approvals, prune=True)
+    if not any("target_id" not in row for _, row in records):
+        return True
+
+    import memguard
+    slots = memguard.settings()["max_browser"]
+    identity = {"title": "owner browser handoff", "pid": os.getpid(),
+                "born": memguard.live_birth(os.getpid())}
+    with ExitStack() as stack:
+        try:
+            # A worker releases its slot only after tearing down its job. Reserve
+            # all slots briefly so none can start Edge or clean up while we claim it.
+            for _ in range(slots):
+                lock = memguard.BrowserLock(STATE, slots)
+                stack.callback(lock.release)
+                lock.acquire(identity)
+        except memguard.Refused:
+            return True
+        approvals = browser.browser_approvals()
+        records = browser.browser_handoffs(approvals, prune=True)
+        held = {row["task_id"] for _, row in records if "target_id" in row}
+        ok = True
+        for path, row in records:
+            aid = row["task_id"]
+            approval = approvals.get(aid, {})
+            if STOP.exists() or "target_id" in row or (approval.get("kind"), approval.get("state")) != ("task", "pending"):
+                continue
+            if aid in held:  # repeated submissions for one task shouldn't open duplicate tabs
+                path.unlink(missing_ok=True)
+                continue
+            try:
+                browser.open_owner_tab(row["url"], lambda target: browser.hold_handoff(path, row, target))
+            except browser.HandoffDeferred:
+                break
+            except (Exception, SystemExit) as e:
+                # Playwright errors may include the full checkout URL. Only log its type.
+                log(f"browser handoff {aid} will retry ({type(e).__name__})")
+                ok = False
+            else:
+                held.add(aid)
+                log(f"browser handoff {aid} opened an owner-held tab")
+        return ok
+
+
+def tidy_browser() -> int:
+    """Keep the legacy cleanup policy, but never offer owner-held targets to it."""
+    import housekeeping
+
+    if (STATE / "browser-handoffs").is_dir():
+        browser = _browser_helper()
+        approvals = browser.browser_approvals()
+        holds = [row for _, row in browser.browser_handoffs(approvals) if "target_id" in row]
+        if holds:
+            from worker import active_workers
+            if active_workers(STATE / "workers", strict=True):
+                return 0
+            held = {row["target_id"] for row in holds}
+            managed = {row["task_id"] for row in holds}
+            candidates = [page for page in browser.tabs() if page["id"] not in held]
+            legacy = [row for aid, row in approvals.items() if aid not in managed]
+            return browser.close_targets(housekeeping.pages_to_close(candidates, legacy, time.time()))
+    return housekeeping.tidy_browser(log=log, notify=lambda t: notify("chat", t))
 
 
 def effective_settings(*, api: bool = False) -> Path:
@@ -1243,6 +1322,7 @@ class Runner:
         next_housekeeping = 0.0
         next_workflows_sweep = time.time() + 300
         next_tidy = time.time() + 900
+        next_browser_handoff = 0.0
         low_disk_warned = 0.0
         stop_deadline = None
         while True:
@@ -1265,6 +1345,13 @@ class Runner:
                         self.shutdown("STOP (principal did not checkpoint within 15 min)")
                 else:
                     self.shutdown("STOP")
+            if not STOP.exists() and time.monotonic() >= next_browser_handoff:
+                try:
+                    delay = 3 if process_browser_handoffs() else 30
+                    next_browser_handoff = time.monotonic() + delay
+                except Exception as e:
+                    next_browser_handoff = time.monotonic() + 30
+                    log(f"browser handoff polling failed ({type(e).__name__})")
             due = [] if STOP.exists() else self.due_reminders()
             if self.mode == "sleeping" and RESTART.exists() and not self.bg_tasks and not self.pending_owner and not due:
                 self.restart()  # nothing in flight while it sleeps, so restart now rather than at turn end
@@ -1318,8 +1405,7 @@ class Runner:
             if time.time() > next_tidy:
                 next_tidy = time.time() + 900
                 try:
-                    import housekeeping
-                    n = housekeeping.tidy_browser(log=log, notify=lambda t: notify("chat", t))
+                    n = tidy_browser()
                     if n:
                         log(f"closed {n} leftover browser tab(s)")
                 except Exception as e:

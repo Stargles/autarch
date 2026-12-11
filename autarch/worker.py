@@ -137,8 +137,9 @@ automatically, not in the repo or %TEMP%. For authorized browser steps use Autar
 Never use the Windows default URL handler (such as start, Start-Process on a URL, or os.startfile on a URL).
 Use no-browser options for authorized CLI sign-in and open the link only in Autarch's browser.
 Run every yt-dlp call through `python autarch/ytlock.py run --` or use refpack.py, which already takes the shared slot.
+If the task says to leave a window open for Kevin, post a task with `python autarch/tell.py approval --task`, then run `python ops/browser/autarch_browser.py handoff "<URL>" --task-id <approval id>`. The runner reopens the URL after you exit. Don't leave your own window open or close any owner-held tabs.
 Clean up before you finish: close every browser tab and
-window you opened (unless the task says to leave one open for Kevin) and shut Autarch's browser only
+window you opened and shut Autarch's browser only
 with `python ops/browser/autarch_browser.py stop` or by closing its pages, never taskkill/Stop-Process on
 msedge (force-killing leaves ghost windows in Alt+Tab), stop every process you
 started, and delete your scratch files. Verify load-bearing facts against primary sources. Finish with a short plain report: what you did, which files you changed or
