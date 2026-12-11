@@ -12,8 +12,8 @@ Keeps ONE long-lived Claude Code session (the principal) working for hours:
   starts a fresh successor); the CLI itself auto-compacts at `autocompact_tokens` (550k);
 * a usage limit, crash or auth failure pauses and then RESUMES the same session;
 * the STOP file (or `/stop` from the owner) checkpoints and shuts down;
-* `autarch/state/restart.request` restarts the runner at the next clean turn boundary (no
-  subagents running), resuming the same session: how runner/instruction changes go live.
+* `autarch/state/restart.request` restarts the runner at the next clean turn boundary,
+  resuming the same session unless it just handed off: how runner/instruction changes go live.
 
 Run:  python autarch/run.py            (start.ps1 launches it detached)
 """
@@ -630,6 +630,7 @@ class Runner:
         self.started_at = now()
         self.next_reminder_check = 0.0
         self.next_reminder_wake = 0.0
+        self.next_kb_sleep = 0.0
         self.principal: Principal | None = None
         self.ctx_tokens = 0
         self.mode = "starting"
@@ -1037,14 +1038,22 @@ class Runner:
         return None
 
     def maybe_kb_sleep(self, *, handoff: bool = False) -> None:
-        settings = CFG.get("kb_sleep") or {}
-        if not settings.get("enabled", True):
+        if not handoff and time.monotonic() < self.next_kb_sleep:
             return
+        if not handoff:
+            self.next_kb_sleep = time.monotonic() + 60
         try:
+            settings = CFG.get("kb_sleep") or {}
+            if not settings.get("enabled", True):
+                return
             import kb_sleep
 
-            status = kb_sleep.launch(ROOT, STATE, settings, force=handoff, at=now())
-            if status.startswith("KB sleep started"):
+            if handoff:
+                kb_sleep.schedule(STATE, settings, at=now())
+                self.next_kb_sleep = 0.0
+                return
+            status = kb_sleep.poll(ROOT, STATE, settings, at=now())
+            if status and status.startswith("KB sleep started"):
                 log(status)
         except Exception as exc:
             # Consolidation is detached maintenance, never a dependency of the next turn.
@@ -1086,17 +1095,20 @@ class Runner:
         if handoff_done:
             self.maybe_kb_sleep(handoff=True)
         if switched:
-            # No new API work may be sent after this result. Preserve the session
-            # even when the normal handoff would have started a fresh generation.
+            # No new API work may be sent after this result.
             self.switch_to_plan(switched, quiet=True)
-            if handoff_done:
-                self.post_report(text, next_start(None))
-                self.principal.send("RESUMED on the Claude plan. Check STATE.md and any detached workers, then continue.")
-                return
         if handoff_done:
             self.post_report(text, next_start(None))
+            restart_requested = RESTART.exists()
+            if switched and not restart_requested:
+                # Preserve the session on the plan when no runner reload was requested.
+                self.principal.send("RESUMED on the Claude plan. Check STATE.md and any detached workers, then continue.")
+                return
             log(f"handoff complete at ctx={self.ctx_tokens}")
             notify("log", f"↻ Principal gen {self.rt['generation']} handed off at ≈{self.ctx_tokens:,} context tokens; successor starting.")
+            if restart_requested:
+                self.restart(fresh=True)
+                return  # refused: the old session was told why and is working on it
             self.principal.close()
             self.start_principal(fresh=True)
             return
@@ -1144,7 +1156,8 @@ class Runner:
                            + (" (fresh session)" if long_sleep else ""))
         else:
             self.post_report(text, next_start(self.wake_at))
-        self.maybe_kb_sleep(handoff=bool(handoff_turn and long_sleep))
+        if handoff_turn and long_sleep:
+            self.maybe_kb_sleep(handoff=True)
         if RESTART.exists() and not self.restart():
             return  # refused: the principal was told why and is working on it
         self.record_good()
@@ -1200,8 +1213,8 @@ class Runner:
         self.mode, self.wake_at = "paused", now() + timedelta(minutes=minutes)
         self.save()
 
-    def restart(self) -> bool:
-        """Hand over to a fresh runner process that resumes this same session.
+    def restart(self, *, fresh: bool = False) -> bool:
+        """Hand over to a new runner, normally keeping the same principal session.
 
         Self-changes are checked first (autarch/selftest.py); if the new runner does not come up,
         the runner code is rolled back to the last commit that booted and worked."""
@@ -1220,12 +1233,15 @@ class Runner:
                 self.mode, self.wake_at = "working", None  # that message starts a new turn
                 self.save()
             return False
-        sleeping = self.mode == "sleeping" and self.wake_at
+        sleeping = not fresh and self.mode == "sleeping" and self.wake_at
         self.rt["resume_sleep_until"] = iso(self.wake_at) if sleeping else None
         log(f"restarting runner {'while sleeping' if sleeping else 'at turn boundary'}: {why!r}")
         self.principal.close()
         self.principal = None
         kill_stale_principals("runner restart: clean up remaining Claude processes")
+        if fresh:
+            # Startup sees no session to resume and increments the generation itself.
+            self.rt["session_id"] = None
         self.mode = "restarting"
         self.save(restart_handoff="direct-child")
         time.sleep(8)  # let the Discord feed flush
@@ -1416,6 +1432,8 @@ class Runner:
                             self.wake_at = now() + timedelta(minutes=15 if len(crashes) >= 3 else 1)
             else:
                 time.sleep(2)
+            if not STOP.exists():
+                self.maybe_kb_sleep()
             if time.time() > next_workflows_sweep:
                 next_workflows_sweep = time.time() + 300
                 self.feed.sweep_workflows()

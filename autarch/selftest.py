@@ -2849,6 +2849,108 @@ def check_kb(tmp: Path) -> None:
                                              "unknown related finding F9999", "invalid related list"))
 
 
+def check_maintenance_warnings(tmp: Path) -> None:
+    import health
+    import kb_sleep
+
+    state = tmp / "maintenance-warnings"
+    state.mkdir()
+    at = datetime(2026, 12, 11, tzinfo=timezone.utc)
+    stamp = at.timestamp()
+    request = state / "restart.request"
+    assert health.restart_request_warning(state, stamp) is None
+    request.write_text("reviewed update", encoding="utf-8")
+    os.utime(request, (stamp, stamp))
+    assert health.restart_request_warning(state, stamp + 3600) is None
+    assert "restart.request is 2.5 hours old" in health.restart_request_warning(state, stamp + 9000)
+    request.unlink()
+    assert health.restart_request_warning(state, stamp + 9000) is None
+
+    settings = {"interval_hours": 24, "max_wait_hours": 2}
+    assert kb_sleep.overdue_warning(state, settings, at=at) is None
+    kb_sleep.schedule(state, settings, at=at)
+    assert kb_sleep.overdue_warning(state, settings, at=at + timedelta(hours=1)) is None
+    assert "pending past" in kb_sleep.overdue_warning(state, settings, at=at + timedelta(hours=3))
+    (state / kb_sleep.PENDING).unlink()
+    kb_sleep.write(state, state / "kb-sleep.json", {"finished_at": at.isoformat()})
+    assert kb_sleep.overdue_warning(state, settings, at=at + timedelta(hours=25)) is None
+    late = at + timedelta(hours=27)
+    assert "overdue by more" in kb_sleep.overdue_warning(state, settings, at=late)
+    kb_sleep.write(state, state / kb_sleep.NO_CHANGES, late.isoformat())
+    assert kb_sleep.overdue_warning(state, settings, at=late) is None
+
+
+def check_handoff_restart(tmp: Path) -> None:
+    """Exercise the real restart handoff and the successor's real startup, without launching Claude."""
+    import run
+
+    state = tmp / "handoff-restart"
+    state.mkdir()
+    request = state / "restart.request"
+    runtime = state / "runtime.json"
+    pending = state / "kb-sleep-pending.json"
+    result = {"result": "Handoff saved.\nNEXT: handoff", "num_turns": 5}
+    old = Mock(auth="plan", effort=run.P["effort"])
+    started = Mock(auth="plan")
+    old.proc.pid, started.proc.pid = 111, 222
+
+    class Booted(Exception):
+        pass
+
+    with (patch.multiple(run, STATE=state, RUNTIME=runtime, RESTART=request, STOP=state / "STOP",
+                         log=Mock(), notify=Mock(), kill_stale_principals=Mock()),
+          patch.object(run.feed, "Feed"), patch.object(run.procs, "scan", return_value=({}, set())),
+          patch.object(run.claude_api, "principal_key", return_value=None),
+          patch.dict(run.CFG, {"kb_sleep": {"enabled": True}}),
+          patch.object(run, "Principal", return_value=started) as principal,
+          patch.object(run.subprocess, "run") as check, patch.object(run.time, "sleep")):
+        runner = run.Runner()
+        runner.rt.update(generation=4, session_id="old-session", turn=6, handoff_reminders_sent=[400000])
+        runner.mode, runner.principal = "working", old
+        runner.post_report = Mock()
+        runner.launch_successor = Mock(return_value=True)
+
+        request.write_text("uncommitted update", encoding="utf-8")
+        check.return_value = subprocess.CompletedProcess([], 1, "", "unclean")
+        runner.on_result(result)
+        assert runner.rt["session_id"] == "old-session" and not request.exists()
+        assert "restart request was refused" in old.send.call_args.args[0]
+        pending_before = pending.read_bytes()
+        old.close.assert_not_called()
+        runner.launch_successor.assert_not_called()
+
+        request.write_text("reviewed update", encoding="utf-8")
+        check.return_value = subprocess.CompletedProcess([], 0, "SELFTEST PASSED", "")
+        try:
+            runner.on_result(result)
+        except SystemExit as exc:
+            assert exc.code == 0
+        else:
+            raise AssertionError("handoff did not reload the runner")
+        assert check.call_args.args[0][-2:] == [str(run.ROOT / "autarch" / "selftest.py"), "--require-clean"]
+        runner.launch_successor.assert_called_once_with()
+        old.close.assert_called_once()
+        principal.assert_not_called()
+        saved = run.read_json(runtime, {})
+        assert not request.exists() and saved["mode"] == "restarting" and saved["principal_pid"] is None
+        assert saved["session_id"] is None and saved["generation"] == 4
+
+        successor = run.Runner()
+        successor.poll_owner = Mock(side_effect=Booted)
+        try:
+            successor.run()
+        except Booted:
+            pass
+        else:
+            raise AssertionError("successor exited before booting the principal")
+        principal.assert_called_once_with(None, runner.effort, None)
+        assert successor.rt["generation"] == 5 and successor.rt["turn"] == 0
+        assert "handoff_reminders_sent" not in successor.rt
+        started.send.assert_called_once()
+        assert started.send.call_args.args[0].startswith("BOOT — you are Autarch principal generation 5,")
+        assert pending.read_bytes() == pending_before
+
+
 def check_kb_sleep(tmp: Path) -> None:
     """Exercise runner dispatch, the detached request and the completion lease without a live pool."""
     from argparse import Namespace
@@ -2861,6 +2963,7 @@ def check_kb_sleep(tmp: Path) -> None:
     results = state / "workers" / "runs"
     marker = state / "kb-sleep.json"
     slot = state / "kb-sleep-active.json"
+    pending = state / "kb-sleep-pending.json"
     root.mkdir()
     head = "a" * 40
     at = datetime.now(timezone.utc)
@@ -2894,21 +2997,27 @@ def check_kb_sleep(tmp: Path) -> None:
             return f"{note}\0{report}\0".encode()
         return git(path, *args)
 
-    R = object.__new__(run.Runner)
-    R.principal = Mock(auth="plan")
-    R.rt = {"turn": 0, "generation": 1}
-    R.stop_sent, R.ctx_tokens, R.bg_tasks = False, 0, []
-    R.bg_nudged, R.short_turns, R.sleep_handoff_sent = False, 0, False
-    R.save = R.post_report = R.start_principal = R.record_good = Mock()
-    R.feed = Mock()
+    def runner():
+        r = run.Runner()
+        r.principal = Mock(auth="plan")
+        r.post_report = r.start_principal = r.record_good = Mock()
+        return r
 
     def end(action):
         R.on_result({"result": f"Done.\nNEXT: {action}", "num_turns": 5})
 
+    def poll():
+        R.next_kb_sleep = 0.0
+        R.maybe_kb_sleep()
+
+    def registered(run_id):
+        return write(f"autarch/state/workers/{run_id}.json", json.dumps({"pid": os.getpid()}))
+
     with ExitStack() as stack:
         for mock in (patch.multiple(run, ROOT=root, STATE=state, STOP=root / "STOP",
-                                    RESTART=state / "restart.request", log=Mock()),
-                     patch.dict(run.CFG, {"kb_sleep": {"interval_hours": 24}}),
+                                    RUNTIME=state / "runtime.json", RESTART=state / "restart.request", log=Mock()),
+                     patch.object(run.feed, "Feed"),
+                     patch.dict(run.CFG, {"kb_sleep": {"interval_hours": 24, "max_wait_hours": 2}}),
                      patch.object(kb_sleep, "git", side_effect=fixture_git),
                      patch.multiple(worker, ROOT=root, STATE=state, WRAPUP=state / "wrapup",
                                     WORKERS=state / "workers", RESULTS=results),
@@ -2921,18 +3030,36 @@ def check_kb_sleep(tmp: Path) -> None:
         perform = stack.enter_context(patch.object(worker, "perform"))
         continuation = stack.enter_context(patch.object(worker, "continue_after_handoff"))
         post = stack.enter_context(patch.object(worker.discord, "new_thread"))
+        first, second = registered("first"), registered("second")
+        R = runner()
         end("handoff")
+        spawn.assert_not_called()  # the turn requests sleep only; the periodic loop dispatches it
+        assert R.start_principal.call_args.kwargs == {"fresh": True}
+        saved_pending = kb_sleep.read(pending)
+        assert saved_pending["workers"] == [first.name, second.name]
+        late = registered("late")
+        first.unlink()
+        clock.return_value = at + timedelta(minutes=1)
+        R = runner()  # a restarted runner must use the disk record, not take a new snapshot
+        end("handoff")
+        poll()
+        spawn.assert_not_called()
+        assert kb_sleep.read(pending) == saved_pending
+        finished_note = "kb/packs/from-finishing-worker.md"
+        write(finished_note, "written during the wait")
+        second.unlink()
+        poll()
         spawn.assert_called_once()
+        assert not pending.exists() and late.exists()
         run_id = spawn.call_args.args[0][-1]
         assert spawn.call_args.args[0][-2] == "--_run" and worker.request_path(run_id).is_file()
-        assert R.start_principal.call_args.kwargs == {"fresh": True}
         assert not marker.exists() and not (results / f"{run_id}.json").exists()
         assert kb_sleep.read(state / "kb-sleep-bootstrap.json") == (at - timedelta(hours=24)).isoformat()
         assert all(c.args[0] == "log" for c in notify.call_args_list)
         plan, delta, receipt = kb_sleep.artifacts(state, run_id)
-        assert set(kb_sleep.read(plan)["files"]) == {note, pack, report}
-        assert all(name in delta.read_text(encoding="utf-8") for name in (note, pack, report))
-        end("handoff")
+        assert set(kb_sleep.read(plan)["files"]) == {note, pack, report, finished_note}
+        assert all(name in delta.read_text(encoding="utf-8") for name in (note, pack, report, finished_note))
+        poll()
         spawn.assert_called_once()  # reservation covers the time before registration/claim
 
         def completed(a, brief, run_handle):
@@ -2948,17 +3075,28 @@ def check_kb_sleep(tmp: Path) -> None:
         perform.side_effect = completed
         assert worker.run_detached(run_id) == 0
         saved = kb_sleep.read(marker)
-        assert saved["commit"] == head and saved["scanned_at"] == at.isoformat() and saved["finished_at"]
+        assert saved["commit"] == head and saved["scanned_at"] == clock.return_value.isoformat() and saved["finished_at"]
         assert saved["files"][note] == kb_sleep.signature(root, note) and venture not in saved["files"]
         assert not any(p.exists() for p in (plan, delta, receipt, slot, worker.request_path(run_id)))
         post.assert_not_called()
         continuation.assert_not_called()
 
-        end("sleep 45m")
+        poll()
         spawn.assert_called_once()  # fresh checkpoint, even with a new note
         clock.return_value = at + timedelta(hours=25)
-        end("sleep 45m")
+        poll()
+        spawn.assert_called_once()
+        waiting = kb_sleep.read(pending)
+        assert waiting["workers"] == [late.name]
+        deadline = datetime.fromisoformat(waiting["deadline"])
+        assert deadline == clock.return_value + timedelta(hours=2)
+        clock.return_value = deadline - timedelta(seconds=1)
+        poll()
+        spawn.assert_called_once()
+        clock.return_value = deadline
+        poll()
         assert spawn.call_count == 2
+        assert late.exists() and not pending.exists()
         late_id = spawn.call_args.args[0][-1]
         late_plan, late_delta, _ = kb_sleep.artifacts(state, late_id)
         assert late_delta.read_text(encoding="utf-8").splitlines()[-1] == f'- Review "{venture}"'
@@ -2973,18 +3111,22 @@ def check_kb_sleep(tmp: Path) -> None:
         perform.side_effect = partial
         assert worker.run_detached(late_id) == 4 and kb_sleep.read(marker) == saved and not slot.exists()
         continuation.assert_not_called()
+        late.unlink()
         (root / venture).unlink()
         end("handoff")
+        poll()
         assert spawn.call_count == 2  # no differences after reverting the late write
+        assert not pending.exists()
+        assert kb_sleep.read(state / kb_sleep.NO_CHANGES) == clock.return_value.isoformat()
+        poll()
+        assert not pending.exists() and spawn.call_count == 2
         assert "no note changes" in kb_sleep.launch(root, state, {}, force=True)
         (root / note).unlink()
+        end("handoff")
         with patch.object(worker, "spawn_detached", side_effect=RuntimeError("fake spawn failure")):
-            try:
-                kb_sleep.launch(root, state, {}, force=True)
-            except RuntimeError:
-                pass
-            else:
-                raise AssertionError("deleted tracked note did not reach dispatch")
+            poll()
+        run.log.assert_called_with("KB sleep dispatch failed (RuntimeError)")
+        assert pending.exists()  # retry without losing the original trigger
         assert not slot.exists() and not list((state / "tmp").glob("kb-sleep-*"))
         assert kb_sleep.read(marker) == saved
 
@@ -3834,6 +3976,8 @@ def main() -> int:
             check_tell_attachments(tmp)
             check_kb(tmp)
             check_kb_sleep(tmp)
+            check_handoff_restart(tmp)
+            check_maintenance_warnings(tmp)
             check_ytlock(tmp)
             check_archive(tmp)
             check_muse(tmp)

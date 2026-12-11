@@ -22,6 +22,8 @@ from state_io import atomic_write
 
 SCOPE = ("kb", "docs/research", "ventures")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+PENDING = "kb-sleep-pending.json"
+NO_CHANGES = "kb-sleep-idle.json"
 
 
 def read(path, default=None):
@@ -107,7 +109,85 @@ def artifacts(state, run_id):
     return (base.with_suffix(".snapshot.json"), base.with_suffix(".changes.md"), base.with_suffix(".receipt.json"))
 
 
-def launch(root, state, settings, *, force=False, pool="auto", at=None):
+def hours(settings, key, default):
+    duration = timedelta(hours=float(settings.get(key, default)))
+    if duration <= timedelta(0):
+        raise ValueError(f"kb_sleep.{key} must be positive")
+    return duration
+
+
+def due_at(state, settings):
+    interval = hours(settings, "interval_hours", 24)
+    marker = read(state / "kb-sleep.json") or {}
+    last = [datetime.fromisoformat(stamp) for stamp in
+            (marker.get("finished_at"), read(state / NO_CHANGES)) if stamp]
+    if last:
+        return max(last) + interval
+    if before := read(state / "kb-sleep-bootstrap.json"):
+        return datetime.fromisoformat(before) + interval
+
+
+def live_registries(state):
+    from worker import active_workers
+
+    return {row["registry"] for row in active_workers(state / "workers")}
+
+
+def schedule(state, settings, *, at):
+    """Save the first trigger's worker set and deadline; later triggers coalesce."""
+    path = state / PENDING
+    pending = read(path)
+    if pending is None:
+        pending = {"triggered_at": at.isoformat(),
+                   "deadline": (at + hours(settings, "max_wait_hours", 8)).isoformat(),
+                   "workers": sorted(live_registries(state))}
+        write(state, path, pending)
+    return pending
+
+
+def active_sleep(state):
+    from worker import alive
+
+    active = read(state / "kb-sleep-active.json")
+    return active is not None and alive(active["pid"])
+
+
+def overdue_warning(state, settings, *, at):
+    if not settings.get("enabled", True):
+        return
+    pending = read(state / PENDING)
+    if pending is not None:
+        if at > datetime.fromisoformat(pending["deadline"]):
+            return "KB sleep has been pending past its worker wait deadline (see autarch/state/kb-sleep-pending.json)"
+        return
+    due = due_at(state, settings)
+    if due and at > due + hours(settings, "max_wait_hours", 8) and not active_sleep(state):
+        return "KB sleep is overdue by more than its worker wait limit with no pending or active run"
+
+
+def poll(root, state, settings, *, at):
+    """Request an overdue sleep, or dispatch one whose original workers have drained."""
+    if (root / "STOP").exists() or (state / "wrapup" / "ALL").exists():
+        return
+    path = state / PENDING
+    pending = read(path)
+    if pending is None:
+        if (due := due_at(state, settings)) and at < due:
+            return
+        if active_sleep(state):
+            return  # an in-progress sleep already satisfies the timer trigger
+        pending = schedule(state, settings, at=at)
+    waiting = set(pending["workers"])
+    if waiting and at < datetime.fromisoformat(pending["deadline"]) and waiting & live_registries(state):
+        return
+    status = launch(root, state, settings, force=True, at=at,
+                    triggered_at=datetime.fromisoformat(pending["triggered_at"]))
+    if status.startswith(("KB sleep started", "KB sleep skipped: no note changes")):
+        path.unlink(missing_ok=True)
+    return status
+
+
+def launch(root, state, settings, *, force=False, pool="auto", at=None, triggered_at=None):
     """Return a local status line. Force bypasses the elapsed-time gate, never the change or lease gates."""
     import worker
 
@@ -118,15 +198,13 @@ def launch(root, state, settings, *, force=False, pool="auto", at=None):
         return "KB sleep blocked by STOP or wrap-up."
     slot = state / "kb-sleep-active.json"
     with locked(state) as held:
-        if not held or ((active := read(slot)) and worker.alive(active["pid"])):
+        if not held or active_sleep(state):
             return "KB sleep already active."
         slot.unlink(missing_ok=True)
         at = at or datetime.now(timezone.utc)
-        interval = timedelta(hours=float(settings.get("interval_hours", 24)))
-        if interval <= timedelta(0):
-            raise ValueError("kb_sleep.interval_hours must be positive")
+        interval = hours(settings, "interval_hours", 24)
         marker = read(state / "kb-sleep.json")
-        if marker and not force and at - datetime.fromisoformat(marker["finished_at"]) < interval:
+        if not force and (due := due_at(state, settings)) and at < due:
             return "KB sleep not due."
         head = git(root, "rev-parse", "HEAD").decode().strip()
         current = snapshot(root)
@@ -135,10 +213,12 @@ def launch(root, state, settings, *, force=False, pool="auto", at=None):
             changed = {name for name in current.keys() | prior.keys() if current.get(name) != prior.get(name)}
         else:
             bootstrap = state / "kb-sleep-bootstrap.json"
-            before = read(bootstrap, (at - interval).isoformat())
+            before = read(bootstrap, ((triggered_at or at) - interval).isoformat())
             initial = first_delta(root, before)
             changed = set(current) if initial is None else initial
         if not changed:
+            # A completed no-op resets the timer without claiming a consolidation checkpoint.
+            write(state, state / NO_CHANGES, at.isoformat())
             return "KB sleep skipped: no note changes."
         if not marker and not bootstrap.exists():
             # A pool outage before the first success must not roll the review window forward.

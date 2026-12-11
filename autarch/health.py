@@ -453,6 +453,18 @@ def handoff_note_warning(state):
     return None
 
 
+def restart_request_warning(state, now=None):
+    now = time.time() if now is None else now
+    try:
+        age = now - (state / "restart.request").stat().st_mtime
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "Could not check the age of autarch/state/restart.request"
+    if age > 2 * 3600:
+        return f"Runner reload still pending: autarch/state/restart.request is {age / 3600:.1f} hours old"
+
+
 def watchlist_warnings(root=HERE.parent, now=None):
     now = time.time() if now is None else now
     ops = root / "ops" / "WATCHLIST.md"
@@ -647,6 +659,18 @@ def main(argv=None, state=STATE):
     stale = handoff_note_warning(state)
     if stale:
         add(3, stale)
+    if warning := restart_request_warning(state, now):
+        add(3, warning)
+    try:
+        from kb_sleep import overdue_warning
+        from worker import _config
+
+        warning = overdue_warning(state, _config().get("kb_sleep") or {},
+                                  at=datetime.fromtimestamp(now, timezone.utc))
+        if warning:
+            add(3, warning)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+        add(3, f"Could not check KB sleep status ({type(exc).__name__})")
     mirror_warning = public_sync_warning(state / "public_sync.log", now)
     if mirror_warning:
         add(3, mirror_warning)
