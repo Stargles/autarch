@@ -4015,6 +4015,55 @@ def check_tell_attachments(tmp: Path) -> None:
             "decision", "pending", "approval-thread", ["approval-thread"])
 
 
+def check_runner_unicode_logging(tmp: Path) -> None:
+    import run
+    import workflows
+
+    state = tmp / "unicode-runner"
+    when = datetime(2026, 12, 11, 10, 32, 53, tzinfo=timezone.utc)
+    threads = [
+        {"id": str(144 * 10**16 + i), "name": f"\U0001f6e0 Caf\u00e9 {i}",
+         "thread_metadata": {"archived": False}}
+        for i in range(2)
+    ]
+    report = "Done \u2014 \U0001f6e0 \u6771\u4eac"
+    discord = workflows.discord
+    with patch.object(run.feed.threading, "Thread"):
+        mirror = run.feed.Feed(run.log, lambda: 1, "opus", "high")
+    mirror.sweep_workflows()
+    mirror.post("log", report)
+
+    with (io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict") as console,
+          redirect_stdout(console),
+          patch.object(run, "STATE", state), patch.object(run, "now", return_value=when),
+          patch.object(workflows, "active_workers", return_value=[]),
+          patch.object(discord, "active_forum_threads", return_value=threads),
+          patch.object(discord, "get_thread", side_effect=threads),
+          patch.object(discord, "recent", return_value=[]),
+          patch.object(discord, "post_to") as notice,
+          patch.object(discord, "edit_thread") as archive,
+          patch.object(discord, "post") as post,
+          patch.object(mirror.q, "get", side_effect=[
+              mirror.q.get_nowait(), mirror.q.get_nowait(), SystemExit,
+          ])):
+        try:
+            mirror._run()
+        except SystemExit:
+            pass  # Terminate the synchronous feed loop after both items.
+        output = console.buffer.getvalue().decode("cp1252")
+
+    log = (state / "run.log").read_text(encoding="utf-8")
+    assert "feed:" not in log, log
+    for thread in threads:
+        tid, title = thread["id"], thread["name"]
+        assert f"workflows: Closed {tid} {title}" in log
+        assert title.encode("cp1252", "backslashreplace").decode("cp1252") in output
+        notice.assert_any_call(tid, workflows.ORPHAN_NOTICE, nonce=f"o{tid}")
+        archive.assert_any_call(tid, name="\u274c " + title[2:], archived=True, locked=True)
+    assert notice.call_count == archive.call_count == 2
+    post.assert_called_once_with("log", report)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--require-clean", action="store_true", help="refuse to load uncommitted code")
@@ -4051,6 +4100,7 @@ def main() -> int:
             check_muse_pool(tmp)
             check_librarian(tmp)
             check_runner_guard(tmp)
+            check_runner_unicode_logging(tmp)
             check_effort(tmp)
             check_reminders(tmp)
             check_status(tmp)

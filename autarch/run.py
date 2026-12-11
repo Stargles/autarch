@@ -69,15 +69,25 @@ def iso(t: datetime | None = None) -> str:
     return (t or now()).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _print_log(text: str, stream) -> None:
+    if stream is None:
+        return
+    # A redirected Windows stream can be cp1252 even when the parent opened its file as UTF-8.
+    # Escape only the characters this stream cannot represent, never the saved log or Discord text.
+    if encoding := getattr(stream, "encoding", None):
+        text = text.encode(encoding, errors="backslashreplace").decode(encoding)
+    print(text, file=stream, flush=True)
+
+
 def log(msg: str) -> None:
     STATE.mkdir(exist_ok=True)
     line = f"{iso()} {msg}"
-    print(localize_log(line), flush=True)
     try:
-        with (STATE / "run.log").open("a", encoding="utf-8") as f:
+        with (STATE / "run.log").open("a", encoding="utf-8", errors="backslashreplace") as f:
             f.write(line + "\n")
     except OSError as e:
-        print(f"could not append to run.log: {e}", file=sys.stderr, flush=True)
+        _print_log(f"could not append to run.log: {e}", sys.stderr)
+    _print_log(localize_log(line), sys.stdout)
 
 
 def read_json(path: Path, default):
@@ -1173,10 +1183,11 @@ class Runner:
             return
         self.good_recorded = True
         try:
-            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True,
-                          creationflags=NO_WINDOW).stdout.strip()
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
+                                  encoding="utf-8", errors="replace", creationflags=NO_WINDOW).stdout.strip()
             dirty = subprocess.run(["git", "status", "--porcelain", "--", "autarch"], cwd=ROOT,
-                                   capture_output=True, text=True, creationflags=NO_WINDOW).stdout.strip()
+                                   capture_output=True, encoding="utf-8", errors="replace",
+                                   creationflags=NO_WINDOW).stdout.strip()
         except Exception as e:
             log(f"could not record last good version: {e}")
             return
@@ -1222,7 +1233,8 @@ class Runner:
         RESTART.unlink(missing_ok=True)
         try:
             check = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "autarch" / "selftest.py"), "--require-clean"],
-                                   cwd=ROOT, capture_output=True, text=True, timeout=300, creationflags=NO_WINDOW)
+                                   cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace",
+                                   timeout=300, creationflags=NO_WINDOW)
         except subprocess.TimeoutExpired as exc:
             failure, out = f"timed out after {exc.timeout} seconds", ""
         else:
