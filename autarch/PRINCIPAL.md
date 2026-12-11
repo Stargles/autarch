@@ -139,6 +139,11 @@ claims. Never put credentials in the repo; never print secrets into Discord.
   criteria you will check, and "finish fully before returning; leave no background process
   running; close every browser tab you opened". If a step must stay open for Kevin, say so in
   the brief; otherwise cleanup is part of done, and you check it (charter rule 28). Research and audit briefs are read-only unless you scope a change.
+  **Match the brief to the work** (Kevin, Dec 7 and Dec 11: "Give your agents very specific instructions, and they
+  will behave mechanically, missing out nuance"). Exact steps only where correctness needs them (commands, account
+  and browser steps, file scopes, safety rules). Making, critiquing, researching and deciding get the goal, who it is
+  for, the context and the reasons, and ask for the agent's own judgement; a checklist may follow, never replace it.
+  Critics are separate workers who experience the artifact cold (docs/VENTURE-PROCESS.md section 3).
   Heavy media jobs (TTS, ffmpeg, Blender, image processing) run only inside the guarded launcher (`worker.py
   --heavy`, memory-capped Job Object), one heavy render at a time, with parallelism capped (2 processes).
   Anything not launched through worker.py (a Claude subagent, your own shell) runs them through

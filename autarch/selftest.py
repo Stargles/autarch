@@ -597,8 +597,11 @@ def check_headless_permissions(settings: dict, argv: list[str], *, principal: bo
     if principal:
         assert {"Agent", "Task", "Skill", "WebFetch", "WebSearch", "NotebookEdit"} <= allow
     else:
-        assert not {"Agent", "Task", "WebSearch"} & allow
-        assert argv[argv.index("--disallowedTools") + 1:][:3] == ["Agent", "Task", "WebSearch"]
+        assert {"WebSearch", "WebFetch"} <= allow
+        assert not {"Agent", "Task"} & allow
+        assert argv[argv.index("--disallowedTools") + 1:][:2] == ["Agent", "Task"]
+        assert "WebSearch" not in argv and "WebFetch" not in argv
+        assert "--include-partial-messages" in argv
 
 
 def check_claude_api(tmp: Path) -> None:
@@ -623,6 +626,21 @@ def check_claude_api(tmp: Path) -> None:
     by_model = {model: dict(zip(meter.MODEL_FIELDS, tokens.values()))}
     budget_result = dict(result, modelUsage=by_model, total_cost_usd=0.2, subtype="error_max_budget_usd")
     assert meter.result_cost(budget_result, model, prices) == (Decimal("0.2"), tokens)
+    assert cfg["web_search_usd_per_1k"] == 10 and cfg["max_searches_per_run"] == 40
+    searched = dict(result, usage=dict(usage, server_tool_use={"web_search_requests": 3, "web_fetch_requests": 4}))
+    searched_counts = dict(tokens, web_search_requests=3)
+    assert meter.result_cost(searched, model, prices) == (Decimal("0.1325"), searched_counts)
+    assert meter.result_cost(dict(searched, total_cost_usd="0.1325"), model, prices) == (
+        Decimal("0.1325"), searched_counts)  # The CLI's inclusive estimate is not charged twice.
+    assert meter.result_cost(searched, model, prices, web_search_usd_per_1k=20)[0] == Decimal("0.1625")
+    side = {haiku: {"inputTokens": 1_000, "outputTokens": 0, "webSearchRequests": 3}}
+    multi = dict(searched, modelUsage={**by_model, **side}, usage=usage)
+    no_search = meter.result_cost(dict(multi, modelUsage={**by_model, haiku: dict(side[haiku], webSearchRequests=0)}),
+                                 model, prices)[0]
+    assert meter.result_cost(multi, model, prices)[0] == no_search + Decimal("0.03")
+    zen = worker._config()["zen"]
+    assert worker.ZEN_DEFAULT == zen["default"] == "subq-savant-1.4-free"
+    assert worker.ZEN_DEFAULT in zen["free_models"] and "tinsel-alpha-free" not in zen["free_models"]
     assert meter.cycle_start(31, date(2027, 2, 27)) == date(2027, 1, 31)
     assert meter.cycle_start(31, date(2027, 2, 28)) == date(2027, 2, 28)
 
@@ -661,6 +679,9 @@ def check_claude_api(tmp: Path) -> None:
             assert env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
             assert not {"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"} & env.keys()
             assert os.environ["ANTHROPIC_API_KEY"] == "wrong-key"
+            assert env["CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION"] == str(cfg["max_searches_per_run"])
+            assert env["CLAUDE_CODE_WEB_SEARCH_REFILLS_PER_HOUR"] == "0"
+            assert env["ANTHROPIC_SMALL_FAST_MODEL"] == model
             assert "--bare" in argv and "--no-session-persistence" in argv
             assert argv[argv.index("--model") + 1] == model
             assert argv[argv.index("--max-budget-usd") + 1] == format(meter.money(cfg["per_run_max_usd"]), "f")
@@ -730,7 +751,8 @@ def check_claude_api(tmp: Path) -> None:
         assert meter.totals(first_next_month, first_next_month) == (0, 0, "")
 
         ledger.unlink()
-        one = meter.money(cfg["per_run_max_usd"]) + Decimal("5.280")  # Sonnet cushion: 1M input + 128K output
+        # Sonnet cushion: 1M input + 128K output, plus 40 searches.
+        one = meter.money(cfg["per_run_max_usd"]) + Decimal("5.280") + Decimal("0.40")
         with patch.dict(cfg, stop_at_usd=float(one * Decimal("1.5"))):
             cap, held = meter.reserve(cfg, "in-flight", model)
             assert cap == meter.money(cfg["per_run_max_usd"]) and held == one
@@ -861,6 +883,31 @@ def check_claude_wrapper(tmp: Path) -> None:
             rc, out, err, run = go(lines(*ctx_events), "off")
         assert sum("Context note" in c.args[0] for c in proc.stdin.write.call_args_list) == 0 and rc == 0
 
+        # CLI WebSearch emits a nested query's attempts and successful result blocks separately.
+        web_call = {"type": "assistant", "message": {"id": "m3", "content": [
+            {"type": "tool_use", "id": "w1", "name": "WebSearch"}]}}
+        web_done = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "w1"}]},
+                    "tool_use_result": {"searchCount": 2, "results": [
+                        {"tool_use_id": "srv1", "content": []}, "Web search error: unavailable"]}}
+        rc, out, err, run = go(lines(*events, web_call, web_done, web_done, final), "search-result-fallback")
+        assert rc == 0 and last_row()["usage"]["web_search_requests"] == 1
+        assert Decimal(last_row()["usd"]) == meter.result_cost(final, model, cfg["prices_per_mtok"])[0] + Decimal("0.01")
+        with patch.object(worker, "_config", return_value={"claude_api": dict(
+                cfg, free_only_confirmed=True, max_searches_per_run=1)}):
+            kill.reset_mock()
+            rc, out, err, run = go(lines(*events, web_call, web_call, web_done), "search-limit")
+            assert rc == 1 and "exceeded the 1-search per-run limit" in out
+            kill.assert_called_once_with(proc)
+            row = last_row()
+            assert row["status"] == "estimated" and row["usage"]["web_search_requests"] == 1
+            assert Decimal(row["usd"]) == meter.result_cost(final, model, cfg["prices_per_mtok"])[0] + Decimal("0.01")
+            kill.reset_mock()
+            rc, out, err, run = go(lines(*events, dict(final, usage=dict(
+                final["usage"], server_tool_use={"web_search_requests": 2}))), "search-result-limit")
+            assert rc == 1 and "exceeded the 1-search per-run limit" in out
+            assert last_row()["status"] == "measured" and last_row()["usage"]["web_search_requests"] == 2
+            kill.assert_called_once_with(proc)
+
         # 2. The reader itself dies mid-run with the agent alive: the agent tree is killed, the report says so,
         #    the traceback is logged and in the run record text, and the debit is the streamed usage, not the hold.
         for error in (OSError("pipe broke"), ValueError("bad line")):
@@ -947,6 +994,24 @@ def check_claude_wrapper(tmp: Path) -> None:
         assert meter.correct_run("s2", "1.00", "t.jsonl") == Decimal("1.00")
         assert meter.totals(today, today) == (cost + 1, 0, "")
         assert meter.UsageTally().snapshot(model, cfg["prices_per_mtok"]) is None
+
+        # Stream deltas are cumulative and assistant blocks can repeat them.
+        partial = meter.UsageTally()
+        web_usage = {"server_tool_use": {"web_search_requests": 2}}
+        def stream_event(**event):
+            return {"type": "stream_event", "session_id": "s", "event": event}
+        partial.add(stream_event(type="message_start", message={"id": "msg", "usage": {"input_tokens": 10}}))
+        partial.add(stream_event(type="message_delta", usage=dict(web_usage, output_tokens=4)))
+        partial.add(stream_event(type="message_delta", usage=dict(web_usage, output_tokens=8)))
+        partial.add({"type": "assistant", "message": {"id": "msg", "usage": web_usage}})
+        partial.add({"type": "assistant", "message": {"id": "next", "usage": {
+            "server_tool_use": {"web_search_requests": 1}}}})
+        snap = partial.snapshot(model, cfg["prices_per_mtok"])
+        assert snap["usage"] == dict.fromkeys(meter.TOKEN_FIELDS, 0) | {
+            "input_tokens": 10, "output_tokens": 8, "web_search_requests": 3}
+        meter.reserve(cfg, "streamed-searches", model)
+        assert meter.settle_stopped("streamed-searches", observed=snap) == (
+            "stopped-estimated", Decimal("0.0301"))
 
 
 def check_worker_mail(tmp: Path) -> None:

@@ -105,7 +105,7 @@ ZEN = "https://opencode.ai/inference"
 ZEN_ENV = "OPENCODE_ZEN_API_KEY"
 ZEN_KEY_FILE = Path.home() / ".autarch-secrets" / "opencode_zen_key.txt"   # Kevin saves a fresh Zen key here
 ZEN_AUTH = Path.home() / ".local" / "share" / "opencode" / "auth.json"   # only its "opencode" (Zen) entry is used
-ZEN_DEFAULT = "tinsel-alpha-free"
+ZEN_DEFAULT = "subq-savant-1.4-free"
 OPENCODE_HOME = STATE / "opencode-home"   # private XDG dirs for the opencode CLI: no auth.json, no global config, no key
 OPENCODE_TIMEOUT_MIN = 120                # wall clock for one opencode worker run; config zen.timeout_minutes overrides
 RATE_RE = re.compile(r"429|too many requests|rate.?limit|FreeUsageLimit|free usage limit", re.I)
@@ -737,7 +737,7 @@ class WorkerRun:
         self.register()
 
     def save_claude_estimate(self, estimate: dict | None) -> None:
-        """Persist streamed token counts (priced, labelled estimated) so a stop or crash settles near the truth."""
+        """Persist streamed usage (priced, labelled estimated) so a stop or crash settles near the truth."""
         if estimate is None:
             self.record.pop("claude_estimate", None)
         else:
@@ -1951,6 +1951,8 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
             run.record["claude_meter_id"] = run_id
             run.register()
         run.check_stop()
+        max_searches = claude_api.search_limit(cfg)
+        search_rate = claude_api.search_rate(cfg)
         cap, held = claude_api.reserve(cfg, run_id, model)
     except claude_api.Refused as e:
         print(f"REFUSED: {e}")
@@ -1970,7 +1972,12 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
     proc = None
     result, metering, exhausted, multiple = {}, None, False, False
     tally = claude_api.UsageTally()
-    prices = cfg.get("prices_per_mtok") or {}
+    prices = cfg["prices_per_mtok"]
+    search_limit_hit = False
+    result_current = False
+
+    def usage_estimate() -> dict | None:
+        return tally.snapshot(model, prices, web_search_usd_per_1k=search_rate)
     reconciled = False
     killed_by_wrapper = False
     wrapper_note = ""
@@ -1998,22 +2005,28 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
         return "had already finished"
 
     def reconcile() -> None:
-        """Turn what the stream showed (a result event, else streamed token counts) into the settlement and report."""
+        """Turn what the stream showed (a result event, else streamed usage) into the settlement and report."""
         nonlocal status, spent, usage, failure, ok, final, reconciled
         reconciled = True
-        if metering is not None:
+        if metering is not None and result_current:
             spent, usage = Decimal(metering["usd"]), metering["usage"]
             status = "measured" if spent <= held else "uncertain"
-        elif not result:
-            snap = tally.snapshot(model, prices)
-            if snap is not None:  # no result event: price the tokens that were streamed, and say so
-                spent, usage = min(Decimal(snap["usd"]), held), snap["usage"]
-                status = "estimated"
+        elif not result_current or search_limit_hit:
+            snap = usage_estimate()
+            if snap is not None:
+                spent, usage = Decimal(snap["usd"]), snap["usage"]
+                status = "estimated" if spent <= held else "uncertain"
         if exhausted:
             status = "exhausted"
             failure = "Claude API credits or provider spend limit exhausted. Pool parked until next cycle."
+        elif search_limit_hit:
+            failure = f"Claude Code exceeded the {max_searches}-search per-run limit."
+            if status == "estimated":
+                failure += " Debit estimated from streamed usage."
+            elif status == "uncertain":
+                failure += " Usage could not be reconciled within the hold. Pool parked until next cycle."
         elif status == "estimated":
-            failure = "Claude Code ended without a final result. Usage is an estimate from streamed token counts."
+            failure = "Claude Code ended without a final result. Usage is an estimate from the stream."
         elif status != "measured":
             failure = "Claude API usage could not be reconciled. Pool parked until next cycle."
         elif (proc.returncode and not killed_by_wrapper) or result.get("is_error") or result.get("subtype") != "success":
@@ -2031,9 +2044,10 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
             prompt = (preamble(run) + redact(brief) + "\n\n"
                       "Never access secrets/anthropic_api_key.txt, inspect Claude's process environment, "
                       "or start another model or API client. Do not pass credentials in tool arguments or outputs.")
-            args = claude_api.child_command(executable, model, a.effort, cap)
+            args = claude_api.child_command(executable, model, a.effort, cap, max_searches)
             try:
-                proc = run.spawn(args, cwd=ROOT, env=claude_api.child_env(key, Path(temp)),
+                env = claude_api.child_env(key, Path(temp), model, max_searches)
+                proc = run.spawn(args, cwd=ROOT, env=env,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
                 status, spent = "uncertain", held
@@ -2077,12 +2091,13 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
                 writer = threading.Thread(target=feed_stdin, daemon=True)
                 writer.start()
                 saved_at, saved = 0.0, None
+                observed_searches = 0
 
                 def save_estimate(force: bool = False) -> None:
                     nonlocal saved_at, saved
-                    if result:
+                    if result_current:
                         return  # the result's own totals replace the running estimate
-                    snap = tally.snapshot(model, prices)
+                    snap = usage_estimate()
                     if snap is None or snap == saved or (not force and time.time() - saved_at < 3):
                         return
                     try:
@@ -2092,7 +2107,8 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
                         pass
 
                 def handle(line: str) -> None:
-                    nonlocal result, metering, exhausted, multiple, streamed
+                    nonlocal result, metering, exhausted, multiple, streamed, result_current
+                    nonlocal search_limit_hit, killed_by_wrapper, observed_searches
                     try:
                         ev = json.loads(line)
                     except (ValueError, RecursionError):
@@ -2100,28 +2116,52 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
                         return
                     if not isinstance(ev, dict):
                         return
-                    if tally.add(ev):
-                        save_estimate()
-                    maybe_remind(ev)
+                    changed = tally.add(ev)
+                    is_result = ev.get("type") == "result"
+                    if changed or is_result:
+                        attempts = tally.search_attempts()
+                        if is_result:
+                            try:
+                                attempts = max(attempts, claude_api.result_searches(ev))
+                            except claude_api.METER_ERRORS:
+                                pass  # Bad result usage must not disable the stream-based limit.
+                        if not search_limit_hit and attempts > max_searches:
+                            search_limit_hit = True
+                            killed_by_wrapper = stop_agent() == "stopped by the wrapper"
+                    if changed:
+                        searches = tally.billed_searches()
+                        # A queued reminder can start another turn after the first result.
+                        if result_current:
+                            result_current = False
+                            save_estimate(force=True)
+                            run.save_claude_cost(None)
+                        else:
+                            save_estimate(force=observed_searches != searches or search_limit_hit)
+                        observed_searches = searches
+                    if not search_limit_hit:
+                        maybe_remind(ev)
                     if ev.get("type") == "result":
                         multiple |= bool(result) and not reminded
                         result_texts.append(str(ev.get("result") or ""))
                         if remind_at:
                             write_stdin("", close=True)  # the session ends after any turn already queued
                         result = ev
+                        result_current = True
                         metering = None
                         if not multiple:
                             try:
-                                cost, counts = claude_api.result_cost(result, model, cfg["prices_per_mtok"])
+                                cost, counts = claude_api.result_cost(
+                                    result, model, prices, observed_searches=tally.billed_searches(),
+                                    web_search_usd_per_1k=search_rate)
                                 metering = {"usd": str(cost), "usage": counts}
                                 if reminded:  # more than one turn: never debit less than the streamed total
-                                    snap = tally.snapshot(model, prices)
+                                    snap = usage_estimate()
                                     if snap is not None and Decimal(snap["usd"]) > cost:
                                         metering = {"usd": snap["usd"], "usage": snap["usage"]}
                             except claude_api.METER_ERRORS:
                                 pass  # A stopped run without reliable totals keeps the hold as its debit.
                         try:
-                            run.save_claude_cost(metering)  # Persist only the debit and token counts, never raw output.
+                            run.save_claude_cost(metering)  # Persist only the debit and usage counts, never raw output.
                         except OSError:
                             print("[worker] could not checkpoint Claude API cost", file=sys.stderr)
                         if ev.get("is_error") or ev.get("subtype") != "success":
@@ -2177,9 +2217,10 @@ def run_claude_api(a, brief: str, run: WorkerRun) -> int:
         if not ok:
             failure = (f"Claude Code worker could not complete its local run (wrapper error; the agent was "
                        f"{state_note}). Traceback: autarch/state/workers/{WRAPPER_LOG}")
-            snap = None if status in ("estimated", "measured", "exhausted") else tally.snapshot(model, prices)
+            snap = None if status in ("estimated", "measured", "exhausted") else usage_estimate()
             if snap is not None:
-                status, spent, usage = "estimated", min(Decimal(snap["usd"]), held), snap["usage"]
+                spent, usage = Decimal(snap["usd"]), snap["usage"]
+                status = "estimated" if spent <= held else "uncertain"
     finally:
         # Settle before posting or reporting, so a Discord failure cannot lose the debit.
         if not run.stop_requested():  # The stop command settles after the wrapper and its agent exit.
