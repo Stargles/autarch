@@ -453,6 +453,25 @@ def handoff_note_warning(state):
     return None
 
 
+def browser_handoff_warnings(state, now):
+    browser_path = str(HERE.parent / "ops" / "browser")
+    if browser_path not in sys.path:
+        sys.path.insert(0, browser_path)
+    import autarch_browser as browser
+
+    approvals = browser.browser_approvals(state=state)
+    records = browser.browser_handoffs(approvals, now=now, state=state)
+    held = {row["task_id"] for _, row in records if "target_id" in row}
+    overdue = {}
+    for _, row in records:
+        aid = row["task_id"]
+        age = now - row["at"]
+        if aid not in held and age >= 15 * 60 and browser.pending_task(approvals.get(aid, {})):
+            overdue[aid] = max(age, overdue.get(aid, 0))
+    return [f"Owner browser handoff {aid} has been pending for {age / 60:.0f} minutes without an open tab"
+            for aid, age in sorted(overdue.items())]
+
+
 def restart_request_warning(state, now=None):
     now = time.time() if now is None else now
     try:
@@ -659,6 +678,11 @@ def main(argv=None, state=STATE):
     stale = handoff_note_warning(state)
     if stale:
         add(3, stale)
+    try:
+        for warning in browser_handoff_warnings(state, now):
+            add(3, warning)
+    except OSError as exc:
+        add(3, f"Could not check owner browser handoffs ({type(exc).__name__})")
     if warning := restart_request_warning(state, now):
         add(3, warning)
     try:

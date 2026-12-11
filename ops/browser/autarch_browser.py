@@ -66,14 +66,15 @@ PORT = 9333
 CDP = f"http://127.0.0.1:{PORT}"
 HANDOFF_DIR = "browser-handoffs"
 HANDOFF_TTL = 24 * 3600
+OWNER_PROCESS = "browser-owner-process.json"
 TASK_ID = re.compile(r"A[0-9]{8}-[0-9]{6}(?:-[0-9]+)?")
 CLOSED_APPROVALS = {"approved", "denied", "withdrawn", "done"}
 
 
-def browser_approvals() -> dict[str, dict]:
+def browser_approvals(*, state: Path | None = None) -> dict[str, dict]:
     """Read tell.py's ledger without printing approval text or URLs."""
     try:
-        lines = (STATE / "approvals.jsonl").read_text(encoding="utf-8").splitlines()
+        lines = ((STATE if state is None else state) / "approvals.jsonl").read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return {}
     records = {}
@@ -97,13 +98,17 @@ def _handoff_url(url: str) -> bool:
         return False
 
 
-def _write_handoff(path: Path, record: dict) -> None:
+def _write_browser_state(path: Path, record: dict) -> None:
     if str(AUTARCH) not in sys.path:
         sys.path.insert(0, str(AUTARCH))
     from state_io import atomic_write
 
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(path, json.dumps(record), STATE / "tmp")
+
+
+def pending_task(approval: dict) -> bool:
+    return (approval.get("kind"), approval.get("state")) == ("task", "pending")
 
 
 def queue_handoff(url: str, task_id: str) -> None:
@@ -113,19 +118,19 @@ def queue_handoff(url: str, task_id: str) -> None:
     if not TASK_ID.fullmatch(task_id):
         raise ValueError("handoff requires the ID from tell.py approval --task")
     task = browser_approvals().get(task_id, {})
-    if (task.get("kind"), task.get("state")) != ("task", "pending"):
+    if not pending_task(task):
         raise ValueError("handoff requires a pending tell.py approval --task")
-    _write_handoff(STATE / HANDOFF_DIR / f"{uuid.uuid4().hex}.json",
-                   {"url": url, "task_id": task_id, "at": time.time()})
+    _write_browser_state(STATE / HANDOFF_DIR / f"{uuid.uuid4().hex}.json",
+                         {"url": url, "task_id": task_id, "at": time.time()})
 
 
 def browser_handoffs(approvals: dict[str, dict], *, now: float | None = None,
-                     prune: bool = False) -> list[tuple[Path, dict]]:
+                     prune: bool = False, state: Path | None = None) -> list[tuple[Path, dict]]:
     """Active requests and holds. Only the runner prunes; a missing ledger row isn't a decision."""
     now = time.time() if now is None else now
     records = []
     try:
-        paths = sorted((STATE / HANDOFF_DIR).iterdir())
+        paths = sorted(((STATE if state is None else state) / HANDOFF_DIR).iterdir())
     except FileNotFoundError:
         return records
     for path in paths:
@@ -139,13 +144,17 @@ def browser_handoffs(approvals: dict[str, dict], *, now: float | None = None,
             row = None
         valid = (isinstance(row, dict) and isinstance(row.get("task_id"), str)
                  and TASK_ID.fullmatch(row["task_id"])
-                 and type(row.get("at")) in (int, float) and -300 <= now - row["at"] < HANDOFF_TTL
+                 and type(row.get("at")) in (int, float) and -300 <= now - row["at"] < float("inf")
                  and ("target_id" not in row and _handoff_url(row.get("url"))
                       or isinstance(row.get("target_id"), str)
                       and re.fullmatch(r"[0-9a-fA-F]{32}", row["target_id"])))
-        if valid and approvals.get(row["task_id"], {}).get("state") not in CLOSED_APPROVALS:
-            records.append((path, row))
-        elif prune:
+        if valid:
+            approval = approvals.get(row["task_id"], {})
+            if (approval.get("state") not in CLOSED_APPROVALS
+                    and (pending_task(approval) or now - row["at"] < HANDOFF_TTL)):
+                records.append((path, row))
+                continue
+        if prune:
             path.unlink(missing_ok=True)
     return records
 
@@ -156,7 +165,7 @@ def owner_target_ids() -> set[str]:
 
 def hold_handoff(path: Path, request: dict, target_id: str) -> None:
     # No longer need the URL once the tab is open. Keep the exact target through redirects.
-    _write_handoff(path, {"task_id": request["task_id"], "at": request["at"], "target_id": target_id})
+    _write_browser_state(path, {"task_id": request["task_id"], "at": request["at"], "target_id": target_id})
 
 
 def running() -> bool:
@@ -235,7 +244,7 @@ class HandoffDeferred(Exception):
 
 
 def start(urls: list[str] | None = None, headless: bool = False, *, standard_memory: bool = False,
-          recover: bool = True) -> None:
+          recover: bool = True, on_launch: Callable[[int], None] | None = None) -> None:
     if running():
         if urls:
             with page() as p:
@@ -276,6 +285,8 @@ def start(urls: list[str] | None = None, headless: bool = False, *, standard_mem
     if headless:
         args.append("--headless=new")
     proc = subprocess.Popen(args + (urls or ["about:blank"]), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if on_launch is not None:
+        on_launch(proc.pid)
     end = time.time() + START_WAIT
     while time.time() < end:
         if _ready():
@@ -356,24 +367,40 @@ def _target_id(context, pg) -> str:
 
 
 def open_owner_tab(url: str, hold: Callable[[str], None]) -> None:
-    """Runner only, with the browser slots reserved. Only open a tab in Edge outside a job."""
+    """Runner only, with all browser slots reserved. Never open in worker-owned Edge."""
     import memguard
+    from msg import RUN_ID_ENV
     from playwright.sync_api import sync_playwright
 
-    def outside_job(pid: int) -> bool:
-        born = memguard.live_birth(pid)
-        return born is not None and memguard.in_any_job(pid, born) is False
+    if os.environ.get(RUN_ID_ENV) or memguard.in_heavy_job():
+        raise HandoffDeferred("handoff must run outside the worker")
 
-    if not outside_job(os.getpid()):
-        raise HandoffDeferred("runner is inside a job or its membership is unreadable")
-    start(headless=False, recover=False)
+    process_record = STATE / OWNER_PROCESS
+
+    def remember_launch(pid: int) -> None:
+        born = memguard.live_birth(pid)
+        if born is not None:
+            _write_browser_state(process_record, {"pid": pid, "born": born})
+
+    # A watchdog-launched runner can be in a Windows job itself. A fresh Edge it
+    # launches may inherit that job, but it cannot be torn down by a browser worker.
+    # Keep the exact process identity across polls and runner restarts.
+    start(headless=False, recover=False, on_launch=remember_launch)
     with sync_playwright() as pw:
         browser = pw.chromium.connect_over_cdp(CDP, timeout=5000)
         session = browser.new_browser_cdp_session()
         processes = session.send("SystemInfo.getProcessInfo")["processInfo"]
         pid = next((p["id"] for p in processes if p["type"] == "browser"), None)
-        if pid is None or not outside_job(pid):
-            raise HandoffDeferred("Edge is inside a job or its membership is unreadable")
+        born = memguard.live_birth(pid) if pid is not None else None
+        if born is None:
+            raise HandoffDeferred("Edge process identity is unreadable")
+        if memguard.in_any_job(pid, born) is not False:
+            try:
+                launched = json.loads(process_record.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                launched = None
+            if launched != {"pid": pid, "born": born}:
+                raise HandoffDeferred("Edge is in a job or its membership is unreadable, and it was not launched by the runner")
         if "HeadlessChrome" in session.send("Browser.getVersion")["userAgent"]:
             if not owner_target_ids():
                 # Shut down only a verified headless browser, gracefully. Retry

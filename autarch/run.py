@@ -123,14 +123,30 @@ def _browser_helper():
     return autarch_browser
 
 
-def process_browser_handoffs() -> bool:
+def process_browser_handoffs(deferrals: dict[str, str]) -> bool:
     """Open queued owner tabs from the runner. False backs off on unexpected failures."""
     if not (STATE / "browser-handoffs").is_dir():
+        deferrals.clear()
         return True
     browser = _browser_helper()
-    approvals = browser.browser_approvals()
-    records = browser.browser_handoffs(approvals, prune=True)
-    if not any("target_id" not in row for _, row in records):
+
+    def requests() -> tuple[set[str], list[tuple[Path, dict]]]:
+        approvals = browser.browser_approvals()
+        records = browser.browser_handoffs(approvals, prune=True)
+        held = {row["task_id"] for _, row in records if "target_id" in row}
+        pending = [(path, row) for path, row in records if "target_id" not in row
+                   and browser.pending_task(approvals.get(row["task_id"], {}))]
+        for aid in deferrals.keys() - {row["task_id"] for _, row in pending}:
+            del deferrals[aid]
+        return held, pending
+
+    def report(aid: str, reason: str) -> None:
+        if deferrals.get(aid) != reason:
+            log(f"browser handoff {aid} {reason}")
+            deferrals[aid] = reason
+
+    held, pending = requests()
+    if not pending:
         return True
 
     import memguard
@@ -146,29 +162,34 @@ def process_browser_handoffs() -> bool:
                 stack.callback(lock.release)
                 lock.acquire(identity)
         except memguard.Refused:
+            for _, row in pending:
+                if row["task_id"] not in held:
+                    report(row["task_id"], "deferred: waiting for the browser slot")
             return True
-        approvals = browser.browser_approvals()
-        records = browser.browser_handoffs(approvals, prune=True)
-        held = {row["task_id"] for _, row in records if "target_id" in row}
+        held, pending = requests()
         ok = True
-        for path, row in records:
+        for index, (path, row) in enumerate(pending):
             aid = row["task_id"]
-            approval = approvals.get(aid, {})
-            if STOP.exists() or "target_id" in row or (approval.get("kind"), approval.get("state")) != ("task", "pending"):
-                continue
+            if STOP.exists():
+                break
             if aid in held:  # repeated submissions for one task shouldn't open duplicate tabs
                 path.unlink(missing_ok=True)
+                deferrals.pop(aid, None)
                 continue
             try:
                 browser.open_owner_tab(row["url"], lambda target: browser.hold_handoff(path, row, target))
-            except browser.HandoffDeferred:
+            except browser.HandoffDeferred as e:
+                for _, waiting in pending[index:]:
+                    if waiting["task_id"] not in held:
+                        report(waiting["task_id"], f"deferred: {e}")
                 break
             except (Exception, SystemExit) as e:
                 # Playwright errors may include the full checkout URL. Only log its type.
-                log(f"browser handoff {aid} will retry ({type(e).__name__})")
+                report(aid, f"will retry ({type(e).__name__})")
                 ok = False
             else:
                 held.add(aid)
+                deferrals.pop(aid, None)
                 log(f"browser handoff {aid} opened an owner-held tab")
         return ok
 
@@ -1374,6 +1395,7 @@ class Runner:
         next_workflows_sweep = time.time() + 300
         next_tidy = time.time() + 900
         next_browser_handoff = 0.0
+        browser_deferrals: dict[str, str] = {}
         low_disk_warned = 0.0
         stop_deadline = None
         while True:
@@ -1398,7 +1420,7 @@ class Runner:
                     self.shutdown("STOP")
             if not STOP.exists() and time.monotonic() >= next_browser_handoff:
                 try:
-                    delay = 3 if process_browser_handoffs() else 30
+                    delay = 3 if process_browser_handoffs(browser_deferrals) else 30
                     next_browser_handoff = time.monotonic() + delay
                 except Exception as e:
                     next_browser_handoff = time.monotonic() + 30
