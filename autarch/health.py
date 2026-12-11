@@ -238,7 +238,7 @@ def capture(args, timeout):
 
 
 def processes():
-    rows = csv.reader(capture(["tasklist.exe", "/FO", "CSV", "/NH"], 3).splitlines())
+    rows = csv.reader(capture(["tasklist.exe", "/FO", "CSV", "/NH"], 20).splitlines())
     table = {int(row[1]): row[0].lower() for row in rows if len(row) >= 2 and row[1].isdigit()}
     if not table:
         raise OSError("empty process snapshot")
@@ -265,22 +265,26 @@ def autarch_processes(add, notes):
             add(2, f"Could not rule out additional Autarch {role}s (PIDs {', '.join(map(str, sorted(unknown)))})")
 
 
-def desktop_codex_pids():
+def desktop_codex_pids(add=None):
     script = ('Get-CimInstance Win32_Process -Filter "Name=\'codex.exe\'" -ErrorAction Stop | '
               "Select-Object ProcessId,ExecutablePath | ConvertTo-Json -Compress")
     try:
-        raw = capture(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], 3)
+        raw = capture(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], 20)
         rows = json.loads(raw) if raw.strip() else []
         if isinstance(rows, dict):
             rows = [rows]
         return {int(row["ProcessId"]) for row in rows
                 if r"\windowsapps\openai.codex_" in (row.get("ExecutablePath") or "").casefold()}
+    except subprocess.TimeoutExpired as exc:
+        if add is not None:
+            add(3, f"Desktop Codex process lookup timed out after {exc.timeout} s")
+        return set()
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
         return set()  # Keep the tasklist result if executable paths cannot be read.
 
 
-def leftover_processes(pids):
-    desktop = desktop_codex_pids() if "codex.exe" in pids.values() else set()
+def leftover_processes(pids, add=None):
+    desktop = desktop_codex_pids(add) if "codex.exe" in pids.values() else set()
     for pid, name in sorted(pids.items()):
         if name in {"excel.exe", "codex.exe", "opencode.exe", "codex", "opencode"}:
             if name != "codex.exe" or pid not in desktop:
@@ -327,7 +331,7 @@ def leftover_autarch_edge_pids(state):
 
     script = ('Get-CimInstance Win32_Process -Filter "Name=\'msedge.exe\'" -ErrorAction Stop | '
               "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress")
-    raw = capture(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], 3)
+    raw = capture(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], 20)
     rows = json.loads(raw) if raw.strip() else []
     if isinstance(rows, dict):
         rows = [rows]
@@ -393,7 +397,7 @@ for name in ("active_forum_threads", "list_active_threads", "active_threads"):
 else:
     print("null")
 """
-    return json.loads(capture([sys.executable, "-B", "-c", code], 5))
+    return json.loads(capture([sys.executable, "-B", "-c", code], 30))
 
 
 def load_marker(state, add):
@@ -634,6 +638,8 @@ def main(argv=None, state=STATE):
             notes.append("Skipped #workflows orphan check — Discord active-thread helper unavailable")
         elif not isinstance(threads, list):
             raise ValueError
+    except subprocess.TimeoutExpired as exc:
+        add(3, f"Active #workflows post lookup timed out after {exc.timeout} s")
     except (OSError, ValueError, subprocess.SubprocessError):
         threads = None
         add(3, "Could not list active #workflows posts")
@@ -643,14 +649,18 @@ def main(argv=None, state=STATE):
         pids = processes()
         live = workers(state, pids, sampled_at, add)
         if not live:
-            for pid, name in leftover_processes(pids):
+            for pid, name in leftover_processes(pids, add):
                 add(4, f"Leftover {name} PID {pid} with no live worker")
             if "msedge.exe" in pids.values():
                 try:
                     for pid in leftover_autarch_edge_pids(state):
                         add(4, f"Leftover Autarch-profile msedge.exe PID {pid} with no live worker")
+                except subprocess.TimeoutExpired as exc:
+                    add(3, f"Leftover Autarch Edge process check timed out after {exc.timeout} s")
                 except (OSError, ValueError, subprocess.SubprocessError):
                     add(3, "Could not check for leftover Autarch Edge processes")
+    except subprocess.TimeoutExpired as exc:
+        add(2, f"Windows process listing for workers and leftovers timed out after {exc.timeout} s")
     except (OSError, subprocess.SubprocessError):
         add(2, "Could not list Windows processes to check workers and leftovers")
     try:
