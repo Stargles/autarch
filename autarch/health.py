@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 from clock import fmt_local
+from pacing import notice as pacing_notice
 from process_guard import scan
 from state_io import atomic_write
 
@@ -705,6 +706,8 @@ def main(argv=None, state=STATE):
         add(3, mirror_warning)
     note = state_size_note(HERE.parent / "STATE.md")
     if note:
+        notes.append(note)
+    if note := pacing_notice(state, now):
         notes.append(note)
     notes.extend(kb_notes(state))
     if not args.no_mark:

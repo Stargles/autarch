@@ -4176,6 +4176,62 @@ def check_runner_unicode_logging(tmp: Path) -> None:
     post.assert_called_once_with("log", report)
 
 
+def check_pacing(tmp):
+    import pacing
+
+    h = pacing.HOUR
+    now = datetime(2026, 12, 11, 21, tzinfo=timezone.utc).timestamp()
+    reset = now + 48 * h
+    reading = {"at": now, "seven_day": 55, "seven_day_resets": reset, "five_hour": 14}
+    for baseline, verdict in [(50, "under pace"), (33, "on pace"), (0, "over pace")]:
+        result = pacing.assess("claude", reading, {now - 24 * h: baseline}, {}, now)
+        assert result.verdict == verdict, result
+        assert result.recent == (55 - baseline) / 24
+        assert result.window == 55 / 120
+    crossed = {now - 22 * h: 93, now - 20 * h: 2}
+    result = pacing.assess("claude", dict(reading, seven_day=22, seven_day_resets=now + 148 * h),
+                           crossed, {}, now)
+    assert result.recent == 1 and result.window == 22 / 20
+    missing_reset = dict(reading, seven_day=22, seven_day_resets=None)
+    assert pacing.assess("claude", missing_reset, crossed, {}, now).reset is None
+    crossed.update({at - pacing.WEEK: used for at, used in crossed.items()})
+    result = pacing.assess("claude", missing_reset, crossed, {}, now)
+    assert result.inferred and result.reset == now - 21 * h + pacing.WEEK and result.recent == 1
+    result = pacing.assess("claude", dict(reading, seven_day_resets=now - h), crossed, {}, now)
+    assert result.reason == "awaiting post-reset reading" and result.deadline_projection is None
+
+    codex = {"stop_at_used_percent": 90, "plan_change": {"date": "2026-12-13"}}
+    cx = {"at": now, "weekly_used_percent": 55, "weekly_resets": reset}
+    result = pacing.assess("codex", cx, {now - 24 * h: 30}, codex, now)
+    assert result.deadline == now + 32 * h and result.ceiling == 90
+    assert result.required == 35 / 29 and result.deadline_projection < result.reset_projection
+    assert pacing.plan_change(codex, now + 32 * h) is None
+    assert pacing.weekly_reading("codex", {"window": "5-hour", "used_percent": 99}) == (None, None)
+    gemini = {"at": now - 3 * h, "left_percent": 1, "resets": reset}
+    result = pacing.assess("gemini", gemini, {}, {}, now)
+    assert result.used == 99 and result.reason == "stale reading" and result.early_hours == 0
+
+    state = tmp / "pacing"
+    state.mkdir()
+    (state / "usage.json").write_text(json.dumps({"claude": reading}), encoding="utf-8")
+    history = state / "usage-history.jsonl"
+    rows = [{"source": "claude", "at": now - 24 * h, "claude_7d": 50},
+            {"source": "codex", "at": now - 2 * h, "claude_7d": 1, "codex_weekly": 40}]
+    history.write_text("\n".join(map(json.dumps, rows)) + "\n{", encoding="utf-8")
+    assert pacing.history(history)["claude"] == {now - 24 * h: 50}
+    assert "Claude 7-day under pace (35 points unused)" in pacing.notice(state, now)
+    assert pacing.notice(state, now) is None
+    later = now + pacing.NOTICE_INTERVAL
+    (state / "usage.json").write_text(json.dumps({"claude": dict(reading, at=later, seven_day=99)}),
+                                     encoding="utf-8")
+    (state / "usage-history.jsonl").write_text(json.dumps(
+        {"source": "claude", "at": now, "claude_7d": 55}), encoding="utf-8")
+    assert pacing.notice(state, later) is None  # a four-hour sample cannot trigger a projection
+    (state / "usage.json").write_text(json.dumps({"claude": dict(reading, at=later, seven_day=100)}),
+                                     encoding="utf-8")
+    assert "Claude 7-day over pace (44h early)" in pacing.notice(state, later)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--require-clean", action="store_true", help="refuse to load uncommitted code")
@@ -4226,6 +4282,7 @@ def main() -> int:
             check_health_acks(tmp)
             check_nested_memguard(tmp)
             check_wait_results(tmp)
+            check_pacing(tmp)
             with redirect_stdout(io.StringIO()):
                 check_scheduler(tmp)
             check_browser_slots(tmp)

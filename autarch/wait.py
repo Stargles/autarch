@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 
 import msg
+import pacing
 import scheduler
 from remind import utc_now, wait_notice
 from state_io import atomic_write
@@ -131,6 +132,7 @@ def main() -> int:
         return 2
     end = time.time() + minutes * 60
     size = inbox_size()
+    checked_pacing = False
     while True:
         if (ROOT / "STOP").exists():
             print("STOP is set: checkpoint and stop.")
@@ -153,6 +155,11 @@ def main() -> int:
         current = workers()
         if current is not None:
             if notice := overdue_notice(current):
+                print(notice)
+                return 0
+        if not checked_pacing:
+            checked_pacing = True
+            if notice := pacing.notice(STATE, time.time()):
                 print(notice)
                 return 0
         remaining = end - time.time()
