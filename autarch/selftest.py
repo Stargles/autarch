@@ -2831,134 +2831,119 @@ def check_browser_slots(tmp: Path) -> None:
 
 def check_browser_handoffs(tmp: Path) -> None:
     import health
-    import housekeeping
     import memguard
     import run
     import tell
-    import worker
+    from msg import RUN_ID_ENV
 
     browser = run._browser_helper()
     state = tmp / "browser-handoff"
     state.mkdir()
     queue = state / browser.HANDOFF_DIR
     ledger = state / "approvals.jsonl"
-    aid, other_aid = "A20261210-210500", "A20261210-210501-2"
-    approvals = [{"id": a, "kind": "task", "state": "pending", "at": run.iso()} for a in (aid, other_aid)]
-    ledger.write_text("".join(json.dumps(row) + "\n" for row in approvals), encoding="utf-8")
-    url = "https://checkout.example.invalid/session?ticket=test"
-    held, blank, old = ("1" * 32, "2" * 32, "3" * 32)
-    pages = [{"id": blank, "url": "about:blank"}, {"id": old, "url": "https://example.invalid"},
-             {"id": held, "url": "https://payment.example.invalid/redirected"}]
-    deferrals: dict[str, str] = {}
+    aid, other = "A20261210-210500", "A20261210-210501-2"
+    ledger.write_text(json.dumps({"id": aid, "kind": "task", "state": "pending", "at": run.iso()}) + "\n",
+                      encoding="utf-8")
+    first, second = [f"https://example.invalid/{page}?ticket=test" for page in ("first", "second")]
+    held = ["1" * 32, "2" * 32]
+    replacement = ["3" * 32, "4" * 32]
+    window = {"target_id": held[0], "target_ids": held, "hwnd": 123, "window_id": 42, "foreground": True}
+    snapshot = Mock()
+    polling = run.BrowserHandoffPoll()
 
-    def fake_open(requested_url, hold):
-        assert requested_url == url
-        assert len(memguard.BrowserLock.holder(state, 2)) == 2, "runner must reserve every browser slot"
-        hold(held)
-
-    with (patch.object(run, "STATE", state), patch.object(run, "STOP", tmp / "browser-STOP"),
-          patch.object(run, "log") as logger, patch.object(browser, "STATE", state),
+    with (patch.dict(os.environ, {RUN_ID_ENV: ""}), patch.object(memguard, "in_heavy_job", return_value=False),
+          patch.multiple(run, STATE=state, STOP=tmp / "browser-STOP"),
+          patch.object(run, "log") as logger, patch.object(run, "notify") as notify,
+          patch.multiple(browser, STATE=state, _window_api=Mock(), _window_pid=Mock(return_value=123)),
           patch.object(tell, "STATE", state),
           patch.object(memguard, "settings", return_value={"max_browser": 2}),
-          patch.object(browser, "start", side_effect=AssertionError("must not start Edge")),
-          patch.object(browser, "running", side_effect=AssertionError("must not query Edge")),
-          patch.object(browser, "open_owner_tab", side_effect=fake_open) as open_tab,
-          patch.object(sys, "argv", ["autarch_browser.py", "handoff", url, "--task-id", aid]),
+          patch.object(browser, "running", return_value=False) as running,
+          patch.object(browser, "_owner_session", return_value=nullcontext((None, snapshot, 123))),
+          patch.object(browser, "_open_owner_window", return_value=window) as launch,
+          patch.object(browser, "_window_targets", return_value=set(held)) as targets,
+          patch.object(browser, "_window_visible", return_value=True) as visible,
+          patch.object(browser, "_foreground", return_value=True) as foreground,
+          patch.object(browser.subprocess, "Popen", side_effect=AssertionError("must not start Edge")),
+          patch.object(sys, "argv", ["autarch_browser.py", "handoff", first, second, "--task-id", aid]),
           redirect_stdout(io.StringIO()) as output):
+        snapshot.send.return_value = {"userAgent": "Edge"}
         browser.main()
-        assert aid in output.getvalue() and url not in output.getvalue()
+        assert aid in output.getvalue() and first not in output.getvalue()
         path, = queue.glob("*.json")
-        edge_pid = 123
-        edge_rows = json.dumps([{"ProcessId": edge_pid, "CommandLine": f'msedge.exe --user-data-dir="{browser.PROFILE}"'}])
-        with patch.object(health, "capture", return_value=edge_rows):
-            assert list(health.leftover_autarch_edge_pids(state)) == [edge_pid], "a queued request is not a hold"
         request = json.loads(path.read_text(encoding="utf-8"))
-        assert request["url"] == url and request["task_id"] == aid and isinstance(request["at"], float)
+        assert request["urls"] == [first, second] and not browser.owner_target_ids()
         stamp = request["at"]
         assert not health.browser_handoff_warnings(state, stamp + 899)
         warning, = health.browser_handoff_warnings(state, stamp + 900)
-        assert aid in warning and "15 minutes" in warning and url not in warning
-        assert health.browser_handoff_warnings(state, stamp + 2 * browser.HANDOFF_TTL)
-        assert not list((state / "tmp").iterdir())
-        open_tab.assert_not_called()
-        for invalid_url, invalid_id in (("file:///test", aid), ("https://user:pw@example.invalid", aid),
-                                        (url, "../invalid"), (url, "A20261210-210509")):
+        assert aid in warning and first not in warning
+        for url, task in (("file:///test", aid), ("https://user:pw@example.invalid", aid),
+                          (first, "../invalid"), (first, other)):
             try:
-                browser.queue_handoff(invalid_url, invalid_id)
+                browser.queue_handoff(url, task)
             except ValueError:
                 pass
             else:
-                assert False, "invalid request was accepted"
+                assert False, "invalid handoff was accepted"
 
         busy = memguard.BrowserLock(state, 2)
         busy.acquire({"pid": os.getpid(), "born": memguard.live_birth(os.getpid()), "title": "worker"})
         try:
-            assert run.process_browser_handoffs(deferrals) and run.process_browser_handoffs(deferrals)
-            open_tab.assert_not_called()
-            logger.assert_called_once_with(f"browser handoff {aid} deferred: waiting for the browser slot")
+            with patch.object(run.time, "time", return_value=stamp + 35):
+                polling.poll()
+                polling.poll()
+            launch.assert_not_called()
+            notify.assert_called_once_with("chat", f"Owner browser handoff {aid} could not be verified "
+                                                  "on Kevin's desktop (waiting for the browser slot).")
+            assert len(memguard.BrowserLock.holder(state, 2)) == 1, "partial reservation leaked"
         finally:
             busy.release()
-        assert not memguard.BrowserLock.holder(state, 2), "partial runner reservation leaked"
 
-        bad = queue / "bad.json"
-        bad.write_text("{malformed", encoding="utf-8")
-        open_tab.side_effect = browser.HandoffDeferred("existing profile process is not ready")
-        assert run.process_browser_handoffs(deferrals) and run.process_browser_handoffs(deferrals)
-        assert len(logger.call_args_list) == 2
-        assert logger.call_args.args[0] == f"browser handoff {aid} deferred: existing profile process is not ready"
-        assert path.exists() and not bad.exists(), "only a valid deferred request is retained"
-        open_tab.side_effect = RuntimeError(url)
-        assert not run.process_browser_handoffs(deferrals) and not run.process_browser_handoffs(deferrals)
-        assert len(logger.call_args_list) == 3
-        assert logger.call_args.args[0] == f"browser handoff {aid} will retry (RuntimeError)"
-        open_tab.side_effect = fake_open
-        open_tab.reset_mock()
-        browser.queue_handoff(url, aid)
-        assert run.process_browser_handoffs(deferrals)
-        open_tab.assert_called_once()
-        held_path, = queue.glob("*.json")
-        record = json.loads(held_path.read_text(encoding="utf-8"))
-        assert record == {"task_id": aid, "at": record["at"], "target_id": held}
-        assert not deferrals and run.process_browser_handoffs(deferrals)
-        open_tab.assert_called_once()
-        assert not health.browser_handoff_warnings(state, stamp + 900)
-
-        with patch.object(health, "capture", return_value=edge_rows) as snapshot:
-            assert not list(health.leftover_autarch_edge_pids(state)), "owner-held Edge is legitimate"
-            snapshot.assert_not_called()
-
-        # Don't close a redirected owner tab, even if it's the oldest.
-        with (patch.object(browser, "tabs", return_value=pages),
-              patch.object(browser.urllib.request, "urlopen", return_value=nullcontext(Mock())) as cdp,
-              patch.object(worker, "active_workers", return_value=[{"pid": 1}]) as active,
-              patch.object(housekeeping, "tidy_browser", return_value=7) as legacy):
-            # A separate pending task still gets the legacy fresh-task safety rule.
-            assert run.tidy_browser() == 0
-            active.return_value = []
-            assert run.tidy_browser() == 0
-            cdp.assert_not_called()
-            assert tell.decide([other_aid, "withdrawn"]) == 0
-            assert run.tidy_browser() == 1
-            assert cdp.call_args.args[0].endswith(old)
-            cdp.reset_mock()
-            assert browser.close_others() == 1
-            assert cdp.call_args.args[0].endswith(old)
-            cdp.reset_mock()
-            browser.stop()
-            assert [c.args[0].rsplit("/", 1)[-1] for c in cdp.call_args_list] == [blank, old]
-            legacy.assert_not_called()
-
-            assert browser.owner_target_ids() == {held}
-            assert browser.browser_handoffs({}, now=record["at"] + browser.HANDOFF_TTL - 1)
-            assert not browser.browser_handoffs({}, now=record["at"] + browser.HANDOFF_TTL)
-            assert browser.browser_handoffs(browser.browser_approvals(), now=record["at"] + browser.HANDOFF_TTL)
-            assert tell.decide([aid, "done"]) == 0
-            assert not browser.owner_target_ids()
-            with patch.object(health, "capture", return_value=edge_rows):
-                assert list(health.leftover_autarch_edge_pids(state)) == [edge_pid], "closed holds do not hide Edge"
+        try:
+            (queue / "bad.json").write_text("{bad", encoding="utf-8")
+            (queue / "legacy-request.json").write_text(
+                json.dumps({"task_id": aid, "at": stamp - 1, "url": first}), encoding="utf-8")
+            polling.poll()
+            launch.assert_called_once_with([first, second], existing=False)
+            assert browser.owner_target_ids() == set(held)
             assert not health.browser_handoff_warnings(state, stamp + 900)
-            assert run.tidy_browser() == 7
-            assert run.process_browser_handoffs(deferrals) and not list(queue.iterdir())
+            assert len(memguard.BrowserLock.holder(state, 2)) == 2, "owner must block browser admissions"
+            record, = queue.glob("*.json")
+            assert record.name == f"owner-{aid}.json" and not polling.failures
+            running.side_effect = lambda endpoint=None: endpoint == browser.OWNER_CDP
+            polling.poll()
+            launch.assert_called_once()
+            foreground.assert_not_called(), "healthy polling must not steal focus"
+
+            visible.return_value = False
+            polling.poll()
+            foreground.assert_called_once_with(snapshot, 123, 123, held[0])
+            visible.return_value = True
+            targets.return_value = {held[0]}  # Closed tab or a partial crash.
+            launch.return_value = dict(window, target_id=replacement[0], target_ids=replacement)
+            polling.poll()
+            launch.assert_called_with([first, second], existing=True)
+            assert browser.owner_target_ids() == set(replacement)
+            assert all(t not in ' '.join(str(c) for c in logger.call_args_list) for t in (first, second))
+
+            targets.return_value = set(replacement)
+            with patch.object(sys, "argv", ["autarch_browser.py", "owner-open", first, second, "--task-id", aid]):
+                browser.main()
+            foreground.assert_called_with(snapshot, 123, 123, replacement[0])
+            assert "verified in the foreground" in output.getvalue()
+            try:
+                browser.start()
+            except browser.HandoffDeferred:
+                pass
+            else:
+                assert False, "worker was allowed to launch against a held profile"
+            browser.stop()
+            assert not any(c.args[0] == "Browser.close" for c in snapshot.send.call_args_list)
+            assert tell.decide([aid, "done"]) == 0
+            polling.poll()
+            assert not list(queue.glob("*.json")) and not browser.owner_target_ids()
+            assert not memguard.BrowserLock.holder(state, 2)
+        finally:
+            polling.close()
 
 
 def check_housekeeping_owner_hold(tmp: Path) -> None:
@@ -3000,71 +2985,57 @@ def check_open_owner_tab(tmp: Path) -> None:
     from msg import RUN_ID_ENV
 
     browser = run._browser_helper()
-    pw, edge, session, context, page = (Mock() for _ in range(5))
-    pw.chromium.connect_over_cdp.return_value = edge
-    edge.new_browser_cdp_session.return_value = session
+    edge, session, context, first_page, second_page = (Mock() for _ in range(5))
     edge.contexts = [context]
-    context.new_page.return_value = page
-    context.new_cdp_session.return_value.send.return_value = {"targetInfo": {"targetId": "9" * 32}}
-    session.send.side_effect = {"SystemInfo.getProcessInfo": {"processInfo": [{"type": "browser", "id": 123}]},
-                                "Browser.getVersion": {"userAgent": "Chrome"}}.__getitem__
-    endpoint = Mock(sync_playwright=lambda: nullcontext(pw))
-    hold = Mock()
-    url = "https://example.invalid/owner"
+    context.pages = [first_page, second_page]
+    orders = ["https://example.invalid/first", "https://example.invalid/second"]
+    ids = ["8" * 32, "9" * 32]
+    tags = ["Autarch-" + "4" * 32, "Autarch-" + "5" * 32]
+    binding = {"SystemInfo.getProcessInfo": {"processInfo": [{"type": "browser", "id": 123}]},
+               "Browser.getWindowForTarget": {"windowId": 42}, "Target.activateTarget": {},
+               "Browser.getVersion": {"userAgent": "HeadlessChrome"}}
+    session.send.side_effect = lambda command, *_: binding[command]
+    cdp_pages = [{"id": target, "title": title} for target, title in zip(ids, tags)]
     state = tmp / "owner-edge"
-    browser_pid = 123
-    births = {os.getpid(): 1, browser_pid: 2}
-    with (patch.dict(sys.modules, {"playwright.sync_api": endpoint}),
-          patch.dict(os.environ, {RUN_ID_ENV: ""}),
-          patch.object(browser, "STATE", state),
-          patch.object(memguard, "live_birth", side_effect=births.get),
+    with (patch.dict(os.environ, {RUN_ID_ENV: ""}), patch.object(browser, "STATE", state),
+          patch.object(browser, "PROFILE", state / "profile"),
           patch.object(memguard, "in_heavy_job", return_value=False),
-          patch.object(memguard, "in_any_job", return_value=True),
-          patch.object(browser, "start") as start):
-        # A pre-existing job-owned Edge without a runner launch record is unsafe.
+          patch.object(memguard, "live_birth", return_value=2) as birth,
+          patch.object(browser, "_cdp_session", return_value=nullcontext((edge, session))) as cdp,
+          patch.object(browser.subprocess, "Popen", return_value=Mock(pid=123)) as popen,
+          patch.object(browser, "uuid", Mock(uuid4=Mock(side_effect=[Mock(hex=t[8:]) for t in tags]))),
+          patch.object(browser, "_page_targets", return_value=cdp_pages),
+          patch.object(browser, "_target_id", side_effect=ids),
+          patch.object(browser, "_find_window", return_value=111),
+          patch.object(browser, "_foreground", return_value=True)):
+        with patch.dict(os.environ, {RUN_ID_ENV: "worker"}):
+            try:
+                browser.service_owner_handoff("A20261210-210500")
+            except browser.HandoffDeferred:
+                pass
+            else:
+                assert False, "worker was allowed to open an owner window"
+            popen.assert_not_called()
+
+        with (patch.object(browser, "running", side_effect=lambda endpoint=None: endpoint is None),
+              patch.object(browser, "_close_browser") as close,
+              patch.object(memguard, "live_birth", side_effect=[2, None])):
+            assert not browser._prepare_owner_edge([])
+            cdp.assert_called_with(browser.CDP)
+            close.assert_called_once_with(session, browser.CDP)
+        opened = browser._open_owner_window(orders, existing=False)
+        cdp.assert_called_with(browser.OWNER_CDP)
+        argv = popen.call_args.args[0]
+        assert "--new-window" in argv and not any(arg.startswith("--headless") for arg in argv)
+        assert tags[0] in argv[-2] and tags[1] in argv[-1]
+        assert opened["target_ids"] == ids and opened["foreground"]
+        assert first_page.goto.call_args.args == (orders[0],) and second_page.goto.call_args.args == (orders[1],)
+        birth.return_value = 3
         try:
-            browser.open_owner_tab(url, hold)
+            with browser._owner_session():
+                assert False, "recycled Edge PID was accepted"
         except browser.HandoffDeferred:
             pass
-        else:
-            assert False, "attached to a worker-owned Edge for handoff"
-        context.new_page.assert_not_called()
-        hold.assert_not_called()
-        with patch.dict(os.environ, {RUN_ID_ENV: "worker"}):
-            start.reset_mock()
-            try:
-                browser.open_owner_tab(url, hold)
-            except browser.HandoffDeferred as e:
-                assert "outside the worker" in str(e)
-            else:
-                assert False, "a worker was allowed to launch an owner browser"
-            start.assert_not_called()
-
-        # The runner and its direct child both report membership in a Windows job.
-        start.side_effect = lambda *, headless, recover, on_launch: on_launch(browser_pid)
-        browser.open_owner_tab(url, hold)
-        assert not start.call_args.kwargs["headless"] and not start.call_args.kwargs["recover"]
-        page.goto.assert_called_once_with(url, wait_until="commit", timeout=10000)
-        page.bring_to_front.assert_called_once()
-        hold.assert_called_once_with("9" * 32)
-        page.close.assert_not_called()
-        start.side_effect = None  # Existing Edge, as on a later poll or runner boot.
-        browser.open_owner_tab(url, hold)
-        assert hold.call_count == 2
-        births[browser_pid] += 1  # Reused PID must not inherit runner provenance.
-        try:
-            browser.open_owner_tab(url, hold)
-        except browser.HandoffDeferred:
-            assert hold.call_count == 2
-        else:
-            assert False, "a recycled Edge PID was accepted"
-        other = Mock()
-        context.pages = [page, other]
-        with (patch.object(browser, "running", return_value=True), patch.object(browser, "tabs", return_value=[]),
-              patch.object(browser, "owner_target_ids", return_value={"9" * 32}),
-              patch.object(browser, "_target_id", side_effect=["9" * 32, "8" * 32])):
-            with browser.page() as work_page:
-                assert work_page is other, "worker must not borrow the owner page"
 
 
 def check_opencode_retry() -> bool:

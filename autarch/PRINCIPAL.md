@@ -72,6 +72,16 @@ words>" "<why, cost, risk, alternatives>"`, and a hands-on step with
 route>"`. Each becomes its own post in #approvals. This should be rare.
 Add `--attach <file>` for clips (repeatable).
 
+For a hands-on browser step, have the worker run
+`python ops/browser/autarch_browser.py handoff "URL1" "URL2" --task-id ID` after posting the task,
+then close its own tabs and finish. The runner waits for the worker's browser slot and opens
+the URLs in order in Kevin's own foreground Edge window. It holds the window while the task
+is pending, checks the desktop and tabs, retries missing pages, and reports unresolved failures
+in #executive-chat. Browser workers wait until the task is settled. To bring up the pages now,
+run `python ops/browser/autarch_browser.py owner-open "URL1" "URL2" --task-id ID`. Reopening uses
+the signed-in profile and starts the pages from their URLs. Give Kevin any site-specific steps
+needed to recreate a channel selection or other form state.
+
 **Never expect a timely answer to an approval. It may take weeks.** Posting one parks that
 one action; it is never a reason to wait, sleep, end a turn or slow down. Plan as if the
 answer will not come, and carry on with everything else. When Kevin does answer, his reply
@@ -99,10 +109,10 @@ claims. Never put credentials in the repo; never print secrets into Discord.
   and products; research; deploying and publishing; every browser or account task; fixing
   what a review found. If you notice yourself writing a script, editing product files,
   deploying, or driving a browser, stop and brief a worker instead.
-- **One director per product** (Kevin, Dec 11): you choose ventures and products (e.g. a video topic) and launch a
-  director from `docs/DIRECTOR-BRIEF.md`; the director owns research, building and blind critique, one worker at a
-  time. Don't micromanage its workers. A product needing more than two revisions (beyond v3) means the process
-  failed: get a post-mortem and fix the cause.
+- **Directors** (Kevin, Dec 11): you choose ventures and products (e.g. a video topic) and, per product, a director
+  (`docs/DIRECTOR-BRIEF.md`; owns research, building and blind critique, one worker at a time; don't micromanage it)
+  or a single maker plus a cold critic. How to choose, and treating such process choices as experiments the
+  reflection compares: `docs/VENTURE-PROCESS.md` section 2. Beyond v3 means the process failed: post-mortem, fix the cause.
 - To correct or ask a running worker, use `python autarch/msg.py send <run id> "..."` and read replies
   with `python autarch/msg.py inbox --for principal --mark-read` when `wait.py` reports worker mail.
 - **Knowledge base.** Learning lives in `kb/`. Never answer Kevin or decide from memory: run

@@ -126,75 +126,71 @@ def _browser_helper():
     return autarch_browser
 
 
-def process_browser_handoffs(deferrals: dict[str, str]) -> bool:
-    """Open queued owner tabs from the runner. False backs off on unexpected failures."""
-    if not (STATE / "browser-handoffs").is_dir():
-        deferrals.clear()
-        return True
-    browser = _browser_helper()
+class BrowserHandoffPoll:
+    """Keep worker slots reserved for pending owner tasks, and verify their windows."""
 
-    def requests() -> tuple[set[str], list[tuple[Path, dict]]]:
+    def __init__(self):
+        self.reservation = ExitStack()
+        self.reserved = False
+        self.failures: dict[str, tuple[float, str, bool]] = {}
+
+    def close(self) -> None:
+        self.reservation.close()
+        self.reserved = False
+
+    def failed(self, aid: str, queued: float | None, reason: str) -> None:
+        now = time.time()
+        since, previous, alerted = self.failures.get(aid, (now if queued is None else queued, "", False))
+        if reason != previous:
+            log(f"browser handoff {aid} will retry ({reason})")
+        if not alerted and now - since >= 30:
+            notify("chat", f"Owner browser handoff {aid} could not be verified on Kevin's desktop ({reason}).")
+            alerted = True
+        self.failures[aid] = since, reason, alerted
+
+    def poll(self) -> None:
+        if not (STATE / "browser-handoffs").is_dir():
+            self.failures.clear()
+            self.close()
+            return
+        import memguard
+
+        browser = _browser_helper()
         approvals = browser.browser_approvals()
-        records = browser.browser_handoffs(approvals, prune=True)
-        held = {row["task_id"] for _, row in records if "target_id" in row}
-        pending = [(path, row) for path, row in records if "target_id" not in row
-                   and browser.pending_task(approvals.get(row["task_id"], {}))]
-        for aid in deferrals.keys() - {row["task_id"] for _, row in pending}:
-            del deferrals[aid]
-        return held, pending
-
-    def report(aid: str, reason: str) -> None:
-        if deferrals.get(aid) != reason:
-            log(f"browser handoff {aid} {reason}")
-            deferrals[aid] = reason
-
-    held, pending = requests()
-    if not pending:
-        return True
-
-    import memguard
-    slots = memguard.settings()["max_browser"]
-    identity = {"title": "owner browser handoff", "pid": os.getpid(),
-                "born": memguard.live_birth(os.getpid())}
-    with ExitStack() as stack:
-        try:
-            # A worker releases its slot only after tearing down its job. Reserve
-            # all slots briefly so none can start Edge or clean up while we claim it.
-            for _ in range(slots):
-                lock = memguard.BrowserLock(STATE, slots)
-                stack.callback(lock.release)
-                lock.acquire(identity)
-        except memguard.Refused:
-            for _, row in pending:
-                if row["task_id"] not in held:
-                    report(row["task_id"], "deferred: waiting for the browser slot")
-            return True
-        held, pending = requests()
-        ok = True
-        for index, (path, row) in enumerate(pending):
+        pending = {}
+        for _, row in browser.browser_handoffs(approvals, prune=True):
             aid = row["task_id"]
-            if STOP.exists():
-                break
-            if aid in held:  # repeated submissions for one task shouldn't open duplicate tabs
-                path.unlink(missing_ok=True)
-                deferrals.pop(aid, None)
-                continue
+            if browser.pending_task(approvals.get(aid, {})):
+                queued = row["at"] if "target_id" not in row else None
+                if aid not in pending or pending[aid] is None:
+                    pending[aid] = queued
+        for aid in self.failures.keys() - pending.keys():
+            del self.failures[aid]
+        if not pending:
+            self.close()
+            return
+        if not self.reserved:
             try:
-                browser.open_owner_tab(row["url"], lambda target: browser.hold_handoff(path, row, target))
+                # Guard releases these slots after it tears down the worker job.
+                self.reservation.enter_context(browser._browser_locks(STATE, memguard.settings()["max_browser"]))
             except browser.HandoffDeferred as e:
-                for _, waiting in pending[index:]:
-                    if waiting["task_id"] not in held:
-                        report(waiting["task_id"], f"deferred: {e}")
-                break
+                for aid, queued in pending.items():
+                    self.failed(aid, queued, str(e))
+                return
+            self.reserved = True
+        for aid, queued in pending.items():
+            if STOP.exists():
+                return
+            try:
+                _, event = browser.service_owner_handoff(aid, worker_slots_reserved=True)
             except (Exception, SystemExit) as e:
-                # Playwright errors may include the full checkout URL. Only log its type.
-                report(aid, f"will retry ({type(e).__name__})")
-                ok = False
+                # Playwright errors may contain a checkout URL.
+                reason = str(e) if isinstance(e, browser.HandoffDeferred) else type(e).__name__
+                self.failed(aid, queued, reason)
             else:
-                held.add(aid)
-                deferrals.pop(aid, None)
-                log(f"browser handoff {aid} opened an owner-held tab")
-        return ok
+                self.failures.pop(aid, None)
+                if event:
+                    log(f"browser handoff {aid} {event}")
 
 
 def tidy_browser() -> int:
@@ -209,7 +205,7 @@ def tidy_browser() -> int:
             from worker import active_workers
             if active_workers(STATE / "workers", strict=True):
                 return 0
-            held = {row["target_id"] for row in holds}
+            held = {target for row in holds for target in row.get("target_ids", [row["target_id"]])}
             managed = {row["task_id"] for row in holds}
             candidates = [page for page in browser.tabs() if page["id"] not in held]
             legacy = [row for aid, row in approvals.items() if aid not in managed]
@@ -1458,7 +1454,7 @@ class Runner:
         next_workflows_sweep = time.time() + 300
         next_tidy = time.time() + 900
         next_browser_handoff = 0.0
-        browser_deferrals: dict[str, str] = {}
+        browser_handoffs = BrowserHandoffPoll()
         low_disk_warned = 0.0
         stop_deadline = None
         while True:
@@ -1483,10 +1479,10 @@ class Runner:
                     self.shutdown("STOP")
             if not STOP.exists() and time.monotonic() >= next_browser_handoff:
                 try:
-                    delay = 3 if process_browser_handoffs(browser_deferrals) else 30
-                    next_browser_handoff = time.monotonic() + delay
+                    browser_handoffs.poll()
+                    next_browser_handoff = time.monotonic() + 3
                 except Exception as e:
-                    next_browser_handoff = time.monotonic() + 30
+                    next_browser_handoff = time.monotonic() + 3
                     log(f"browser handoff polling failed ({type(e).__name__})")
             due = [] if STOP.exists() else self.due_reminders()
             if (self.mode == "sleeping" and RESTART.exists() and not self.bg_tasks and not self.pending_owner
