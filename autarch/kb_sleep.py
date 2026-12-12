@@ -24,6 +24,9 @@ SCOPE = ("kb", "docs/research", "ventures")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 PENDING = "kb-sleep-pending.json"
 NO_CHANGES = "kb-sleep-idle.json"
+ACTIVE = "kb-sleep-active.json"
+WRAPUP_SECONDS = 30 * 60
+STOP_GRACE_SECONDS = 5 * 60
 
 
 def read(path, default=None):
@@ -127,68 +130,70 @@ def due_at(state, settings):
         return datetime.fromisoformat(before) + interval
 
 
-def live_registries(state):
-    from worker import active_workers
+def active_run(state):
+    from worker import alive, memguard
 
-    return {row["registry"] for row in active_workers(state / "workers")}
-
-
-def schedule(state, settings, *, at):
-    """Save the first trigger's worker set and deadline; later triggers coalesce."""
-    path = state / PENDING
-    pending = read(path)
-    if pending is None:
-        pending = {"triggered_at": at.isoformat(),
-                   "deadline": (at + hours(settings, "max_wait_hours", 8)).isoformat(),
-                   "workers": sorted(live_registries(state))}
-        write(state, path, pending)
-    return pending
+    active = read(state / ACTIVE)
+    if active and alive(active["pid"]):
+        if active.get("born") is None or memguard.created_at(active["pid"]) == active["born"]:
+            return active
 
 
 def active_sleep(state):
-    from worker import alive
-
-    active = read(state / "kb-sleep-active.json")
-    return active is not None and alive(active["pid"])
+    return active_run(state) is not None
 
 
 def overdue_warning(state, settings, *, at):
-    if not settings.get("enabled", True):
-        return
-    pending = read(state / PENDING)
-    if pending is not None:
-        if at > datetime.fromisoformat(pending["deadline"]):
-            return "KB sleep has been pending past its worker wait deadline (see autarch/state/kb-sleep-pending.json)"
+    if not settings.get("enabled", True) or active_sleep(state):
         return
     due = due_at(state, settings)
-    if due and at > due + hours(settings, "max_wait_hours", 8) and not active_sleep(state):
-        return "KB sleep is overdue by more than its worker wait limit with no pending or active run"
+    if due is None and (pending := read(state / PENDING)):
+        due = datetime.fromisoformat(pending["triggered_at"])
+    delay = hours(settings, "warn_after_hours", 48)
+    if due and at > due + delay:
+        return f"KB sleep has been due for over {delay.total_seconds() / 3600:g} hours; arrange an idle window."
 
 
-def poll(root, state, settings, *, at):
-    """Request an overdue sleep, or dispatch one whose original workers have drained."""
-    if (root / "STOP").exists() or (state / "wrapup" / "ALL").exists():
+def poll(root, state, settings, *, at, principal_idle=None):
+    """Keep a due request pending until the principal and all workers are idle."""
+    if not settings.get("enabled", True) or (root / "STOP").exists() or (state / "wrapup" / "ALL").exists():
+        return
+    due = due_at(state, settings)
+    if (due and at < due) or active_sleep(state):
         return
     path = state / PENDING
     pending = read(path)
     if pending is None:
-        if (due := due_at(state, settings)) and at < due:
-            return
-        if active_sleep(state):
-            return  # an in-progress sleep already satisfies the timer trigger
-        pending = schedule(state, settings, at=at)
-    waiting = set(pending["workers"])
-    if waiting and at < datetime.fromisoformat(pending["deadline"]) and waiting & live_registries(state):
+        pending = {"triggered_at": (due or at).isoformat()}
+        write(state, path, pending)
+    if principal_idle is False:
         return
-    status = launch(root, state, settings, force=True, at=at,
+    status = launch(root, state, settings, at=at, principal_idle=principal_idle,
                     triggered_at=datetime.fromisoformat(pending["triggered_at"]))
     if status.startswith(("KB sleep started", "KB sleep skipped: no note changes")):
         path.unlink(missing_ok=True)
     return status
 
 
-def launch(root, state, settings, *, force=False, pool="auto", at=None, triggered_at=None):
+def principal_offline(root, state):
+    """A CLI launch leaves idle-window dispatch to the runner whenever it is up."""
+    import process_guard as procs
+
+    lock = procs.read_state(state / "run.lock")
+    runtime = procs.read_state(state / "runtime.json")
+    if lock is None or runtime is None:
+        return False
+    for row in (lock, runtime):
+        pid = procs.process_id(row.get("pid"))
+        if pid and procs.alive(pid) is not False:
+            return False
+    matches, unknown = procs.scan(root / "autarch", "principal", watch=(runtime.get("principal_pid"),))
+    return not (matches or unknown)
+
+
+def launch(root, state, settings, *, force=False, pool="auto", at=None, triggered_at=None, principal_idle=None):
     """Return a local status line. Force bypasses the elapsed-time gate, never the change or lease gates."""
+    import scheduler
     import worker
 
     if not force and not settings.get("enabled", True):
@@ -196,11 +201,18 @@ def launch(root, state, settings, *, force=False, pool="auto", at=None, triggere
     root = root.resolve()
     if (root / "STOP").exists() or (state / "wrapup" / "ALL").exists():
         return "KB sleep blocked by STOP or wrap-up."
-    slot = state / "kb-sleep-active.json"
-    with locked(state) as held:
+    slot = state / ACTIVE
+    # Serialize the scan and sleep reservation with worker startup and admission.
+    with scheduler.locked(state), locked(state) as held:
         if not held or active_sleep(state):
             return "KB sleep already active."
         slot.unlink(missing_ok=True)
+        if principal_idle is False or (principal_idle is None and not principal_offline(root, state)):
+            return "KB sleep waiting for an idle principal."
+        workers = worker.active_workers(state / "workers", strict=True)
+        if any(row.get("born") is None or worker.memguard.created_at(row["pid"]) in (None, row["born"])
+               for row in workers):
+            return "KB sleep waiting for all workers to drain."
         at = at or datetime.now(timezone.utc)
         interval = hours(settings, "interval_hours", 24)
         marker = read(state / "kb-sleep.json")
@@ -242,7 +254,7 @@ def launch(root, state, settings, *, force=False, pool="auto", at=None, triggere
             if (root / "STOP").exists() or (state / "wrapup" / "ALL").exists():
                 return "KB sleep blocked by STOP or wrap-up."
             pid = worker.start_detached(a, brief, run_id)
-            write(state, slot, {"run_id": run_id, "pid": pid})
+            write(state, slot, {"run_id": run_id, "pid": pid, "born": worker.memguard.created_at(pid)})
         finally:
             # A detached child must see its reservation before it can run.
             if not slot.exists():
@@ -254,9 +266,10 @@ def launch(root, state, settings, *, force=False, pool="auto", at=None, triggere
 
 @contextmanager
 def claim(state, run_id):
-    slot = state / "kb-sleep-active.json"
+    slot = state / ACTIVE
     with locked(state, wait=10) as held:
-        if not held or read(slot) != {"run_id": run_id, "pid": os.getpid()}:
+        active = read(slot) if held else None
+        if not active or active["run_id"] != run_id or active["pid"] != os.getpid():
             yield False
             return
         try:
@@ -271,7 +284,7 @@ def record(root, state, run_id, edited):
     """A worker acknowledges review and names only its own finished KB edits."""
     root = root.resolve()
     plan, _, receipt = artifacts(state, run_id)
-    if os.environ.get(RUN_ID_ENV) != run_id or (read(state / "kb-sleep-active.json") or {}).get(
+    if os.environ.get(RUN_ID_ENV) != run_id or (read(state / ACTIVE) or {}).get(
             "run_id") != run_id:
         raise ValueError("sleep-record is only for the active sleep worker")
     if halted(root, state, run_id):

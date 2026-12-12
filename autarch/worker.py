@@ -725,6 +725,7 @@ class WorkerRun:
         self.librarian_job = None
         self.librarian_deadline = 0.0
         self.librarian_note = ""
+        self.sleep_deadline = None
 
     def register(self) -> None:
         _atomic_write(self.registry, json.dumps(self.record, ensure_ascii=False))
@@ -736,9 +737,14 @@ class WorkerRun:
     def stop_requested(self) -> bool:
         return stop_path(self.registry.stem).exists()
 
+    def sleep_expired(self) -> bool:
+        return self.sleep_deadline is not None and time.monotonic() >= self.sleep_deadline
+
     def check_stop(self) -> None:
         if self.stop_requested():
             raise SystemExit(130)
+        if self.sleep_expired():
+            raise SystemExit(4)
 
     def save_claude_cost(self, metering: dict | None) -> None:
         if metering is None:
@@ -866,7 +872,7 @@ class WorkerRun:
 
         def watch_stop():
             while proc.poll() is None:
-                if self.stop_requested() or (ROOT / "STOP").exists():
+                if self.stop_requested() or self.sleep_expired() or (ROOT / "STOP").exists():
                     kill_tree(proc)
                     return
                 time.sleep(1)
@@ -1400,12 +1406,9 @@ def continue_after_handoff(a: argparse.Namespace, run_id: str, report: str) -> s
                "An earlier worker on this brief stopped at a clean point and left the note below. Continue from "
                f"there and do not redo finished work. This is continuation {done + 1} of at most {MAX_CONTINUATIONS}.\n\n"
                + note)
-    request = request_path(new_id)
     try:
-        _atomic_write(request, json.dumps(row, ensure_ascii=False))
-        spawn_detached([sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), "--_run", new_id])
+        start_detached(argparse.Namespace(**row), row["brief"], new_id)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
-        request.unlink(missing_ok=True)
         return f"[handoff] Could not start the continuation ({e}). Note kept at autarch/state/workers/handoffs/{path.name}."
     path.unlink(missing_ok=True)
     return f"[handoff] Continuation started as \"{row['title']}\" (run {new_id}); it has the original brief plus the note."
@@ -1430,11 +1433,23 @@ def run_request(a, run_id: str) -> int:
     rc = 1
     handoff_line = guard_line = ""
     sleep = getattr(a, "kb_sleep", False)
+    sleep_timer = None
     completed = False
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
-            WORKERS.mkdir(parents=True, exist_ok=True)
-            run.register()
+            with scheduler.locked(STATE):
+                WORKERS.mkdir(parents=True, exist_ok=True)
+                run.register()
+            if sleep:
+                import kb_sleep
+
+                def wrap_up_sleep():
+                    WRAPUP.mkdir(parents=True, exist_ok=True)
+                    _atomic_write(WRAPUP / run_id, "KB sleep reached its 30-minute limit. Wrap up now.\n")
+
+                run.sleep_deadline = time.monotonic() + kb_sleep.WRAPUP_SECONDS + kb_sleep.STOP_GRACE_SECONDS
+                sleep_timer = threading.Timer(kb_sleep.WRAPUP_SECONDS, wrap_up_sleep)
+                sleep_timer.start()
             run.check_stop()
             if (ROOT / "STOP").exists():
                 raise SystemExit("REFUSED: STOP is set.")
@@ -1473,9 +1488,13 @@ def run_request(a, run_id: str) -> int:
                 if run.stop_requested():
                     rc = 130
                     print(STOP_LINE)
+                if sleep_timer is not None:
+                    sleep_timer.cancel()
+                    sleep_timer.join()
+                if run.sleep_expired():
+                    print("[sleep] Wrap-up grace period ended.")
+                    rc = 4
                 if rc == 0 and sleep:
-                    import kb_sleep
-
                     try:
                         if (not completed or kb_sleep.halted(ROOT, STATE, run_id)
                                 or handoff_note(out.getvalue().partition("\n[usage] ")[0])
@@ -1511,12 +1530,22 @@ def run_request(a, run_id: str) -> int:
 
 def start_detached(a: argparse.Namespace, brief: str, run_id: str) -> int:
     request = request_path(run_id)
-    try:
-        _atomic_write(request, json.dumps(dict(vars(a), brief=brief), ensure_ascii=False))
-        return spawn_detached([sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), "--_run", run_id])
-    except (OSError, RuntimeError, subprocess.TimeoutExpired):
-        request.unlink(missing_ok=True)
-        raise
+    sleep = getattr(a, "kb_sleep", False)
+    # KB sleep already holds the admission lock. Other callers publish the newborn
+    # worker before its child can enter run_request and before KB sleep can scan.
+    with contextlib.nullcontext() if sleep else scheduler.locked(STATE):
+        try:
+            _atomic_write(request, json.dumps(dict(vars(a), brief=brief), ensure_ascii=False))
+            pid = spawn_detached([sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), "--_run", run_id])
+            if not sleep:
+                WORKERS.mkdir(parents=True, exist_ok=True)
+                row = {"pid": pid, "born": memguard.created_at(pid), "title": a.title,
+                       "started": time.time(), "stop_protocol": 1}
+                _atomic_write(WORKERS / f"{run_id}.json", json.dumps(row, ensure_ascii=False))
+            return pid
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            request.unlink(missing_ok=True)
+            raise
 
 
 def launch_and_wait(a: argparse.Namespace, brief: str) -> int:

@@ -37,6 +37,8 @@ sys.path.insert(0, str(HERE))
 import claude_api  # noqa: E402
 import discord  # noqa: E402
 import feed  # noqa: E402
+import kb_sleep  # noqa: E402
+import scheduler  # noqa: E402
 import process_guard as procs  # noqa: E402
 import remind  # noqa: E402
 from clock import eastern_instants, eastern_local, fmt_local, localize_log  # noqa: E402
@@ -671,6 +673,7 @@ class Runner:
         self.short_turns = 0
         self.bg_tasks: list[str] = []   # the principal's background tasks still running
         self.bg_nudged = False          # already told it not to end a turn to wait on them
+        self.unconfirmed_turns = 0     # results still needed after mid-turn input
         self.turn_started: float | None = None
         self.rt.setdefault("session", self.rt["turn"])  # work blocks reported; a pushed-back turn is not one
         self.feed = feed.Feed(log, lambda: self.rt["session"] + 1, P["model"], self.effort)
@@ -807,8 +810,21 @@ class Runner:
             log(f"closing approval {aid} failed: {e}")
         return m
 
+    def kb_sleep_notice(self) -> str:
+        if kb_sleep.active_sleep(STATE):
+            return "\nKB sleep is active. Avoid editing kb/ or the journal until it finishes."
+        return ""
+
+    def side_input_sent(self) -> None:
+        if self.mode == "sleeping":
+            self.mode, self.wake_at = "working", None
+        else:
+            # The next result could belong to the old turn, with this input still in Claude's queue.
+            self.unconfirmed_turns = max(1, self.unconfirmed_turns) + 1
+
     def flush_operator(self) -> None:
-        if not OPERATOR_NOTE.exists() or not self.principal or not self.principal.alive():
+        if (not OPERATOR_NOTE.exists() or not self.principal or not self.principal.alive()
+                or kb_sleep.active_sleep(STATE)):
             return
         try:
             note = OPERATOR_NOTE.read_text(encoding="utf-8").strip()
@@ -824,8 +840,7 @@ class Runner:
                 f"you are changing.\n{note}"):
             OPERATOR_NOTE.unlink(missing_ok=True)
             log(f"operator note delivered: {note[:120]!r}")
-            if self.mode == "sleeping":
-                self.mode, self.wake_at = "working", None
+            self.side_input_sent()
 
     def flush_owner(self) -> None:
         if not self.pending_owner or not self.principal or not self.principal.alive():
@@ -842,12 +857,11 @@ class Runner:
                "A message labelled `#approval <id>` is his reply inside that approval's post; if it starts "
                "with approve/deny/done the runner has already recorded it and closed the post, otherwise "
                "close it with `python autarch/tell.py decide <id> approved|denied|done ...`.\n" + "\n".join(parts))
-        if self.principal.send(msg):
+        if self.principal.send(msg + self.kb_sleep_notice()):
             n = len(self.pending_owner)
             self.pending_owner.clear()
             self.feed.line(f"-# 📨 Delivered {'your message' if n == 1 else f'{n} messages'} to the executive.")
-            if self.mode == "sleeping":
-                self.mode, self.wake_at = "working", None
+            self.side_input_sent()
 
     def due_reminders(self) -> list[dict]:
         if time.monotonic() < self.next_reminder_check:
@@ -861,7 +875,8 @@ class Runner:
 
     def flush_reminders(self, due: list[dict]) -> None:
         for reminder in due:
-            if STOP.exists() or self.mode not in ("working", "sleeping") or not self.principal or not self.principal.alive():
+            if (STOP.exists() or self.mode not in ("working", "sleeping") or not self.principal
+                    or not self.principal.alive() or kb_sleep.active_sleep(STATE)):
                 return
             if self.mode == "sleeping":
                 self.refresh_effort()
@@ -890,8 +905,7 @@ class Runner:
                 log(f"could not finalize reminder {rid}; dispatch will not be replayed: {e}")
             if not sent:
                 return
-            if self.mode == "sleeping":
-                self.mode, self.wake_at = "working", None
+            self.side_input_sent()
             preview = " ".join(note.split())
             log(f"reminder delivered: {rid} {preview[:120]}")
             self.feed.line(f"-# {preview[:300]}")
@@ -899,12 +913,15 @@ class Runner:
     def wake_if_needed(self, due: list[dict]) -> None:
         if self.mode not in ("sleeping", "paused"):
             return
+        if not self.pending_owner and kb_sleep.active_sleep(STATE):
+            return
         wake = self.wake_at and now() >= self.wake_at
         if self.mode == "sleeping" and (wake or self.pending_owner or (due and self.rt.get("fresh_on_wake"))):
-            self.mode, self.wake_at = "working", None
             if self.rt.pop("fresh_on_wake", False):
+                self.mode, self.wake_at = "working", None
                 why = "Kevin's message" if self.pending_owner else "a reminder" if due else "the scheduled time"
-                log(f"waking from a long sleep ({why}): starting a fresh session")
+                source = "the KB sleep handoff" if self.rt.pop("kb_sleep_handoff", False) else "a long sleep"
+                log(f"waking from {source} ({why}): starting a fresh session")
                 if self.principal:
                     self.principal.close()
                 self.start_principal(fresh=True)
@@ -913,6 +930,7 @@ class Runner:
             else:
                 self.refresh_effort()
                 if not self.pending_owner:
+                    self.mode, self.wake_at = "working", None
                     self.principal.send(f"WAKE at {iso()} — your requested sleep is over. " + continue_prompt(self.rt["turn"]))
         elif self.mode == "paused" and (wake or self.pending_owner or
                                         (due and time.monotonic() >= self.next_reminder_wake)):
@@ -920,7 +938,8 @@ class Runner:
                 # Don't restart every loop if the principal still cannot start.
                 self.next_reminder_wake = time.monotonic() + 30
             self.wake_at = None
-            self.start_principal(fresh=not self.rt.get("session_id"))
+            fresh = self.rt.pop("fresh_on_wake", False) or not self.rt.get("session_id")
+            self.start_principal(fresh=fresh)
 
     # ---- lifecycle
     def refresh_effort(self) -> None:
@@ -943,6 +962,7 @@ class Runner:
         self.feed.reset_agents(effort=self.effort)
         self.bg_tasks = []
         self.bg_nudged = False
+        self.unconfirmed_turns = 0
         if fresh:
             self.rt["generation"] += 1
             self.rt["session_id"] = None
@@ -961,10 +981,12 @@ class Runner:
             self.rt.pop("handoff_reminders_sent", None)
         if not quiet or self.mode != "sleeping":
             self.mode = "working"
+        if not quiet:
+            self.rt.pop("kb_sleep_handoff", None)
         log(f"principal gen {self.rt['generation']} {'resumed' if resume else 'started'} "
             f"pid={self.principal.proc.pid} resume={resume} auth={self.principal.auth} effort={self.principal.effort}")
         if not resume:
-            self.principal.send(boot_prompt(self.rt["generation"]))
+            self.principal.send(boot_prompt(self.rt["generation"]) + self.kb_sleep_notice())
         elif quiet:
             pass  # the normal continue or wake message will start the next turn
         else:
@@ -974,7 +996,7 @@ class Runner:
                 "were running inside Claude are gone, but detached workers can still be running. Check "
                 "`python autarch/worker.py --results` and the active workers before relaunching anything. "
                 "Check `python autarch/tell.py inbox` and `python autarch/tell.py approvals` (open asks to Kevin), "
-                "re-orient from STATE.md if needed, and continue.")
+                "re-orient from STATE.md if needed, and continue." + self.kb_sleep_notice())
         self.save()
 
     def switch_to_plan(self, why: str, *, quiet: bool) -> None:
@@ -1052,6 +1074,8 @@ class Runner:
                 self.rt["session_id"] = ev["session_id"]
                 self.save()
         elif t == "assistant":
+            if self.mode == "sleeping" and not ev.get("parent_tool_use_id"):
+                self.mode, self.wake_at = "working", None
             if not ev.get("parent_tool_use_id") and self.turn_started is None:
                 self.turn_started = time.time()
                 self.feed.line(f"-# \u2500\u2500\u2500 Session {self.rt['session'] + 1} \u00b7 "
@@ -1068,29 +1092,23 @@ class Runner:
             return "exit"
         return None
 
-    def maybe_kb_sleep(self, *, handoff: bool = False) -> None:
-        if not handoff and time.monotonic() < self.next_kb_sleep:
+    def maybe_kb_sleep(self, *, check_now: bool = False, handoff: bool = False) -> None:
+        if not check_now and time.monotonic() < self.next_kb_sleep:
             return
-        if not handoff:
-            self.next_kb_sleep = time.monotonic() + 60
+        self.next_kb_sleep = time.monotonic() + 60
         try:
-            settings = CFG.get("kb_sleep") or {}
-            if not settings.get("enabled", True):
-                return
-            import kb_sleep
-
-            if handoff:
-                kb_sleep.schedule(STATE, settings, at=now())
-                self.next_kb_sleep = 0.0
-                return
-            status = kb_sleep.poll(ROOT, STATE, settings, at=now())
+            principal_alive = self.principal is not None and self.principal.alive()
+            idle = not principal_alive or ((self.mode == "sleeping" or handoff)
+                                          and not self.bg_tasks and not self.bg_nudged
+                                          and not self.unconfirmed_turns and not self.pending_owner)
+            status = kb_sleep.poll(ROOT, STATE, CFG.get("kb_sleep") or {}, at=now(), principal_idle=idle)
             if status and status.startswith("KB sleep started"):
                 log(status)
         except Exception as exc:
-            # Consolidation is detached maintenance, never a dependency of the next turn.
             log(f"KB sleep dispatch failed ({type(exc).__name__})")
 
     def on_result(self, ev: dict) -> None:
+        self.unconfirmed_turns = max(0, self.unconfirmed_turns - 1)
         switched = ""
         if self.principal.auth == "api":
             billing = self.principal.billing_failed or self.principal.stderr_billing_failed or billing_event(ev)
@@ -1123,14 +1141,20 @@ class Runner:
             self.shutdown("stopped by owner")
             return
         handoff_done = action == "handoff"
-        if handoff_done:
-            self.maybe_kb_sleep(handoff=True)
         if switched:
             # No new API work may be sent after this result.
             self.switch_to_plan(switched, quiet=True)
         if handoff_done:
             self.post_report(text, next_start(None))
             restart_requested = RESTART.exists()
+            if not restart_requested:
+                self.maybe_kb_sleep(check_now=True, handoff=True)
+            if kb_sleep.active_sleep(STATE):
+                self.mode, self.wake_at = "sleeping", now()
+                self.rt["fresh_on_wake"] = not switched or restart_requested
+                self.rt["kb_sleep_handoff"] = self.rt["fresh_on_wake"]
+                self.save()
+                return
             if switched and not restart_requested:
                 # Preserve the session on the plan when no runner reload was requested.
                 self.principal.send("RESUMED on the Claude plan. Check STATE.md and any detached workers, then continue.")
@@ -1180,6 +1204,9 @@ class Runner:
             self.principal.send(SLEEP_HANDOFF_PROMPT.format(when=fmt_local(wake_at, date=True)))
             self.save()
             return
+        sleep_active = kb_sleep.active_sleep(STATE)
+        if not wake_at and sleep_active:
+            wake_at = now()  # an owner turn ended, but KB sleep still holds the next CONTINUE
         self.mode, self.wake_at = ("sleeping", wake_at) if wake_at else ("working", None)
         self.rt["fresh_on_wake"] = long_sleep
         if handoff_turn:
@@ -1187,13 +1214,13 @@ class Runner:
                            + (" (fresh session)" if long_sleep else ""))
         else:
             self.post_report(text, next_start(self.wake_at))
-        if handoff_turn and long_sleep:
-            self.maybe_kb_sleep(handoff=True)
-        if RESTART.exists() and not self.restart():
+        if RESTART.exists() and not sleep_active and not self.restart():
             return  # refused: the principal was told why and is working on it
         self.record_good()
         if self.wake_at:
             log(f"sleeping until {iso(self.wake_at)}")
+            if not sleep_active:
+                self.maybe_kb_sleep(check_now=True)
         else:
             self.refresh_effort()
             self.principal.send(continue_prompt(self.rt["turn"]))
@@ -1374,6 +1401,9 @@ class Runner:
         last_active = parse(self.rt.get("heartbeat")) if prev_mode in ("working", "restarting") \
             else parse(self.rt.get("last_turn_ok_at"))
         cold = last_active is None or now() - last_active > FRESH_AFTER_SLEEP
+        # An offline CLI launch may have been reserving the window when this runner started.
+        with scheduler.locked(STATE):
+            sleep_active = kb_sleep.active_sleep(STATE)
         if wake and not fresh and wake > now():
             self.start_principal(fresh=False, quiet=True)
             self.mode, self.wake_at = "sleeping", wake
@@ -1388,7 +1418,12 @@ class Runner:
                 notify("log", "↻ Starting a fresh session from STATE.md (the previous one went cold).")
                 fresh = True
             self.rt.pop("fresh_on_wake", None)
-            self.start_principal(fresh=fresh)
+            if sleep_active:
+                self.mode, self.wake_at = "paused", now()
+                self.rt["fresh_on_wake"] = fresh
+                self.save()
+            else:
+                self.start_principal(fresh=fresh)
         crashes: list[float] = []
         last_save = 0.0
         next_housekeeping = 0.0
@@ -1426,8 +1461,9 @@ class Runner:
                     next_browser_handoff = time.monotonic() + 30
                     log(f"browser handoff polling failed ({type(e).__name__})")
             due = [] if STOP.exists() else self.due_reminders()
-            if self.mode == "sleeping" and RESTART.exists() and not self.bg_tasks and not self.pending_owner and not due:
-                self.restart()  # nothing in flight while it sleeps, so restart now rather than at turn end
+            if (self.mode == "sleeping" and RESTART.exists() and not self.bg_tasks and not self.pending_owner
+                    and not due and not kb_sleep.active_sleep(STATE)):
+                self.restart(fresh=self.rt.pop("kb_sleep_handoff", False))
             self.wake_if_needed(due)
             self.flush_owner()
             self.flush_operator()

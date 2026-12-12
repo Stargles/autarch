@@ -98,8 +98,9 @@ def reason(row, queued, available, cfg, now, *, browser_holders=None):
     holders = memguard.HeavyLock.holder(max_heavy=slots)
     full = len(holders) >= slots
     # Drain for an aged heavy waiter only when a slot is free. If all are occupied,
-    # withholding light admissions cannot get the waiter started.
-    draining = not full and any(aged(w) for w in queued)
+    # withholding light admissions cannot get the waiter started. Nor can it when no heavy
+    # job of ours is running: the memory it waits for is the owner's, so light work proceeds.
+    draining = not full and bool(holders) and any(aged(w) for w in queued)
     if draining and not row["heavy"]:
         return "waiting for a heavy worker queued over 10 minutes"
     held = memguard.reserved_mb(cfg, holders)
@@ -130,6 +131,13 @@ def reason(row, queued, available, cfg, now, *, browser_holders=None):
 
 def admit_locked(state, row, queued):
     """Caller holds locked(state) until the granted worker's running registration is visible."""
+    from kb_sleep import active_run
+
+    if sleep := active_run(state):
+        if row["registry"] != f"{sleep['run_id']}.json" or row["pid"] != sleep["pid"]:
+            raise memguard.Refused("waiting for KB sleep")
+        # These workers arrived after the reservation and cannot compete with it.
+        queued = [row]
     now = time.time()
     ledger = read(state)
     recent = [(at, mb) for at, mb in ledger.get("starts", []) if 0 <= now - at < BURST_SECONDS]

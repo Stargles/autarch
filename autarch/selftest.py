@@ -105,6 +105,8 @@ DRIVER = textwrap.dedent('''
     run.Principal.send = lambda self, text: sent.append(text) or _send(self, text)
     run.procs.scan = lambda *args, **kwargs: ({}, set())
     run.CFG["discord"]["poll_seconds"] = 0
+    # The KB sleep fixture exercises dispatch separately, with a controlled checkout and worker pool.
+    run.CFG["kb_sleep"] = {"enabled": False}
     run.P["effort"] = "high"  # The scenario must change effort even if the live default changes.
     R = run.Runner()
     poll_owner = R.poll_owner
@@ -2508,7 +2510,8 @@ def check_scheduler(tmp: Path) -> None:
         assert wait.overdue_notice(wait.workers()).startswith("1 workers queued over an hour")
         assert wait.overdue_notice(wait.workers()) is None
         memory.return_value = 3500
-        assert "heavy worker queued" in later.guard(c, c.brief)
+        # No heavy job of ours is running, so draining cannot free memory: light work proceeds (Dec 11 deadlock).
+        assert later.guard(c, c.brief) is None
         memory.return_value = 8000
         assert heavy.guard(d, d.brief) is None and heavy.lock is not None
         heavy.cleanup()
@@ -3045,16 +3048,15 @@ def check_maintenance_warnings(tmp: Path) -> None:
     request.unlink()
     assert health.restart_request_warning(state, stamp + 9000) is None
 
-    settings = {"interval_hours": 24, "max_wait_hours": 2}
+    settings = {"interval_hours": 24}
     assert kb_sleep.overdue_warning(state, settings, at=at) is None
-    kb_sleep.schedule(state, settings, at=at)
-    assert kb_sleep.overdue_warning(state, settings, at=at + timedelta(hours=1)) is None
-    assert "pending past" in kb_sleep.overdue_warning(state, settings, at=at + timedelta(hours=3))
-    (state / kb_sleep.PENDING).unlink()
+    kb_sleep.write(state, state / kb_sleep.PENDING, {"triggered_at": at.isoformat()})
+    assert kb_sleep.overdue_warning(state, settings, at=at + timedelta(hours=48)) is None
+    assert "due for over 48 hours" in kb_sleep.overdue_warning(state, settings, at=at + timedelta(hours=49))
     kb_sleep.write(state, state / "kb-sleep.json", {"finished_at": at.isoformat()})
-    assert kb_sleep.overdue_warning(state, settings, at=at + timedelta(hours=25)) is None
-    late = at + timedelta(hours=27)
-    assert "overdue by more" in kb_sleep.overdue_warning(state, settings, at=late)
+    assert kb_sleep.overdue_warning(state, settings, at=at + timedelta(hours=72)) is None
+    late = at + timedelta(hours=73)
+    assert "arrange an idle window" in kb_sleep.overdue_warning(state, settings, at=late)
 
     root = tmp / "owner-inbox"
     store = kb.KB(root)
@@ -3086,7 +3088,6 @@ def check_handoff_restart(tmp: Path) -> None:
     state.mkdir()
     request = state / "restart.request"
     runtime = state / "runtime.json"
-    pending = state / "kb-sleep-pending.json"
     result = {"result": "Handoff saved.\nNEXT: handoff", "num_turns": 5}
     old = Mock(auth="plan", effort=run.P["effort"])
     started = Mock(auth="plan")
@@ -3122,8 +3123,6 @@ def check_handoff_restart(tmp: Path) -> None:
             assert runner.mode == "working" and runner.wake_at is None
             old.close.assert_not_called()
             runner.launch_successor.assert_not_called()
-        pending_before = pending.read_bytes()
-
         request.write_text("reviewed update", encoding="utf-8")
         check.side_effect = None
         check.return_value = subprocess.CompletedProcess([], 0, "SELFTEST PASSED", "")
@@ -3154,7 +3153,7 @@ def check_handoff_restart(tmp: Path) -> None:
         assert "handoff_reminders_sent" not in successor.rt
         started.send.assert_called_once()
         assert started.send.call_args.args[0].startswith("BOOT — you are Autarch principal generation 5,")
-        assert pending.read_bytes() == pending_before
+        assert not (state / "kb-sleep-active.json").exists()
 
 
 def check_kb_sleep(tmp: Path) -> None:
@@ -3205,8 +3204,9 @@ def check_kb_sleep(tmp: Path) -> None:
 
     def runner():
         r = run.Runner()
-        r.principal = Mock(auth="plan")
-        r.post_report = r.start_principal = r.record_good = Mock()
+        r.principal = Mock(auth="plan", effort=r.effort)
+        r.principal.proc.pid = os.getpid()
+        r.post_report, r.start_principal, r.record_good = Mock(), Mock(), Mock()
         return r
 
     def end(action):
@@ -3216,14 +3216,14 @@ def check_kb_sleep(tmp: Path) -> None:
         R.next_kb_sleep = 0.0
         R.maybe_kb_sleep()
 
-    def registered(run_id):
-        return write(f"autarch/state/workers/{run_id}.json", json.dumps({"pid": os.getpid()}))
+    def registered(run_id, status):
+        return write(f"autarch/state/workers/{run_id}.json", json.dumps({"pid": os.getpid(), "status": status}))
 
     with ExitStack() as stack:
         for mock in (patch.multiple(run, ROOT=root, STATE=state, STOP=root / "STOP",
                                     RUNTIME=state / "runtime.json", RESTART=state / "restart.request", log=Mock()),
                      patch.object(run.feed, "Feed"),
-                     patch.dict(run.CFG, {"kb_sleep": {"interval_hours": 24, "max_wait_hours": 2}}),
+                     patch.dict(run.CFG, {"kb_sleep": {"interval_hours": 24}}),
                      patch.object(kb_sleep, "git", side_effect=fixture_git),
                      patch.multiple(worker, ROOT=root, STATE=state, WRAPUP=state / "wrapup",
                                     WORKERS=state / "workers", RESULTS=results),
@@ -3236,27 +3236,38 @@ def check_kb_sleep(tmp: Path) -> None:
         perform = stack.enter_context(patch.object(worker, "perform"))
         continuation = stack.enter_context(patch.object(worker, "continue_after_handoff"))
         post = stack.enter_context(patch.object(worker.discord, "new_thread"))
-        first, second = registered("first"), registered("second")
         R = runner()
-        end("handoff")
-        spawn.assert_not_called()  # the turn requests sleep only; the periodic loop dispatches it
-        assert R.start_principal.call_args.kwargs == {"fresh": True}
-        saved_pending = kb_sleep.read(pending)
-        assert saved_pending["workers"] == [first.name, second.name]
-        late = registered("late")
-        first.unlink()
-        clock.return_value = at + timedelta(minutes=1)
-        R = runner()  # a restarted runner must use the disk record, not take a new snapshot
-        end("handoff")
+        R.mode = "working"
+        poll()
+        spawn.assert_not_called()  # due and no workers, but the principal is in a turn
+        assert kb_sleep.read(pending) == {"triggered_at": at.isoformat()}
+
+        first = registered("first", "running")
+        R.mode = "sleeping"
         poll()
         spawn.assert_not_called()
-        assert kb_sleep.read(pending) == saved_pending
+        late = registered("late", "queued")  # arrived after the original due check
+        first.unlink()
+        clock.return_value = at + timedelta(minutes=1)
+        poll()
+        spawn.assert_not_called()  # even one queued worker prevents dispatch
+        assert kb_sleep.read(pending) == {"triggered_at": at.isoformat()}
         finished_note = "kb/packs/from-finishing-worker.md"
         write(finished_note, "written during the wait")
-        second.unlink()
+        late.unlink()
+        R.bg_tasks = ["principal subagent"]
         poll()
+        spawn.assert_not_called()
+        R.bg_tasks.clear()
+        R.mode = "working"
+        R.side_input_sent()
+        end("sleep 2m")
+        poll()
+        spawn.assert_not_called()  # the old turn ended with a follow-up still unconfirmed
+        end("handoff")
         spawn.assert_called_once()
-        assert not pending.exists() and late.exists()
+        R.start_principal.assert_not_called()
+        assert R.mode == "sleeping" and not pending.exists()
         run_id = spawn.call_args.args[0][-1]
         assert spawn.call_args.args[0][-2] == "--_run" and worker.request_path(run_id).is_file()
         assert not marker.exists() and not (results / f"{run_id}.json").exists()
@@ -3267,6 +3278,32 @@ def check_kb_sleep(tmp: Path) -> None:
         assert all(name in delta.read_text(encoding="utf-8") for name in (note, pack, report, finished_note))
         poll()
         spawn.assert_called_once()  # reservation covers the time before registration/claim
+
+        args = Namespace(title="New worker", brief="Do work", priority="high")
+        new = worker.WorkerRun("new", args.title)
+        assert new.guard(args, args.brief) == "waiting for KB sleep"
+        assert kb_sleep.read(new.registry)["status"] == "queued" and new.job is None
+        # The reserved sleep worker still gets admission ahead of the new, higher-priority waiter.
+        sleep_run = worker.WorkerRun(run_id, "KB sleep")
+        job = Mock(cap_mb=2048)
+        with (patch.object(worker.memguard, "available_mb", return_value=8192),
+              patch.object(worker.memguard.HeavyLock, "holder", return_value={}),
+              patch.object(worker.memguard, "admit", return_value=(job, None))):
+            sleep_args = Namespace(title="KB sleep", priority="low")
+            assert sleep_run.guard(sleep_args, "Review notes") is None
+        sleep_run.registry.unlink()
+
+        R.wake_if_needed([])
+        R.start_principal.assert_not_called()
+        R.pending_owner.append({"at": "2026-12-11T00:00Z", "channel": "chat", "id": "1", "text": "Owner check"})
+        R.wake_if_needed([])
+        R.start_principal.assert_called_once_with(fresh=True)
+        R.flush_owner()
+        assert "Avoid editing kb/" in R.principal.send.call_args.args[0]
+        R.principal.send.reset_mock()
+        end("continue")
+        R.wake_if_needed([])
+        R.principal.send.assert_not_called()
 
         def completed(a, brief, run_handle):
             assert a.kb_sleep and a.sleep_fallback and a.effort == "medium" and "kb/SLEEP-BRIEF.md" in brief
@@ -3286,23 +3323,33 @@ def check_kb_sleep(tmp: Path) -> None:
         assert not any(p.exists() for p in (plan, delta, receipt, slot, worker.request_path(run_id)))
         post.assert_not_called()
         continuation.assert_not_called()
+        R.wake_if_needed([])
+        assert "CONTINUE" in R.principal.send.call_args.args[0]
+        end("sleep 2m")
+        with (patch.object(worker.memguard, "available_mb", return_value=8192),
+              patch.object(worker.memguard.HeavyLock, "holder", return_value={}),
+              patch.object(worker.memguard, "admit", return_value=(job, None))):
+            assert new.guard(args, args.brief) is None
+        new.registry.unlink()
 
+        R.mode = "sleeping"
         poll()
         spawn.assert_called_once()  # fresh checkpoint, even with a new note
         clock.return_value = at + timedelta(hours=25)
+        late = registered("late", "queued")
         poll()
         spawn.assert_called_once()
-        waiting = kb_sleep.read(pending)
-        assert waiting["workers"] == [late.name]
-        deadline = datetime.fromisoformat(waiting["deadline"])
-        assert deadline == clock.return_value + timedelta(hours=2)
-        clock.return_value = deadline - timedelta(seconds=1)
+        assert datetime.fromisoformat(kb_sleep.read(pending)["triggered_at"]) == kb_sleep.due_at(state, {})
+        # Even a pending record from the previous implementation cannot force a launch.
+        kb_sleep.write(state, pending, dict(kb_sleep.read(pending),
+                      workers=[], deadline=clock.return_value.isoformat()))
+        clock.return_value += timedelta(hours=49)
         poll()
         spawn.assert_called_once()
-        clock.return_value = deadline
+        assert "due for over 48 hours" in kb_sleep.overdue_warning(state, {}, at=clock.return_value)
+        late.unlink()
         poll()
-        assert spawn.call_count == 2
-        assert late.exists() and not pending.exists()
+        assert spawn.call_count == 2 and not pending.exists()
         late_id = spawn.call_args.args[0][-1]
         late_plan, late_delta, _ = kb_sleep.artifacts(state, late_id)
         assert late_delta.read_text(encoding="utf-8").splitlines()[-1] == f'- Review "{venture}"'
@@ -3311,24 +3358,28 @@ def check_kb_sleep(tmp: Path) -> None:
             write(kb_sleep.read(late_plan)["journal"], f"<!-- kb-sleep:{late_id} -->\n")
             with patch.dict(os.environ, {worker.RUN_ID_ENV: late_id}):
                 kb_sleep.record(root, state, late_id, [])
+            timer.call_args.args[1]()  # the wall-clock timer requests cooperative wrap-up
+            assert (state / "wrapup" / late_id).exists()
             print("HANDOFF NOTE\nPartial pass; notes remain.")
             return 0
 
         perform.side_effect = partial
-        assert worker.run_detached(late_id) == 4 and kb_sleep.read(marker) == saved and not slot.exists()
+        with patch.object(worker.threading, "Timer") as timer:
+            assert worker.run_detached(late_id) == 4
+            assert timer.call_args.args[0] == 30 * 60
+        assert kb_sleep.read(marker) == saved and not slot.exists()
+        assert not (state / "wrapup" / late_id).exists()
         continuation.assert_not_called()
-        late.unlink()
         (root / venture).unlink()
-        end("handoff")
         poll()
         assert spawn.call_count == 2  # no differences after reverting the late write
         assert not pending.exists()
         assert kb_sleep.read(state / kb_sleep.NO_CHANGES) == clock.return_value.isoformat()
         poll()
         assert not pending.exists() and spawn.call_count == 2
-        assert "no note changes" in kb_sleep.launch(root, state, {}, force=True)
+        assert "no note changes" in kb_sleep.launch(root, state, {}, force=True, principal_idle=True)
         (root / note).unlink()
-        end("handoff")
+        clock.return_value += timedelta(hours=25)
         with patch.object(worker, "spawn_detached", side_effect=RuntimeError("fake spawn failure")):
             poll()
         run.log.assert_called_with("KB sleep dispatch failed (RuntimeError)")

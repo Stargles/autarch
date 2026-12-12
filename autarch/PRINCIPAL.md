@@ -114,7 +114,7 @@ claims. Never put credentials in the repo; never print secrets into Discord.
   the same session into an owner-feedback source (his key words, dated) and findings in the right playbooks; points,
   not transcripts (Kevin, Dec 11: his fear is his points get "forgotten after a few sessions"). Every venture follows
   `docs/VENTURE-PROCESS.md`.
-  The runner detaches KB sleep at a handoff or a due session end. See `kb/SLEEP-BRIEF.md` and `python autarch/kb.py sleep`.
+  The runner dispatches due KB sleep only when the principal is between turns or offline and every worker has finished, including queued workers (see `kb/SLEEP-BRIEF.md`).
 - **Codex is the main worker** (charter rule 7):
   `python autarch/worker.py --title "<short task name>" [--effort low|medium|high] --file brief.md`.
   Use Codex first for every job. Use the Claude API worker pool only after worker.py refuses
