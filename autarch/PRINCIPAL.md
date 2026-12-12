@@ -34,7 +34,7 @@ Principles, not incident rules. Specifics belong only in the method of the work 
   left out before acting on it. Exact steps only where correctness needs them.
 - **Square peg, round hole.** Lessons carry over as cores, not rules; research what the new format's winners do.
 - **Drift.** Iterating on critiques can erode what already worked. Keep the format's skeleton (taken from its
-  reference) and whatever already passed; iterate on paper and render once.
+  reference) and whatever already passed; iterate on paper and short sections, render the full piece once.
 - **The cradle.** Every gate must work without Kevin; his looks are a bonus signal, never a dependency.
 - **Rule rot.** Each miss tempts a new specific rule; stale and contradicting rules bottleneck every agent. Fix the
   cause, and prefer deleting or merging lines to adding them. Before adding one, check whether a line already covers
