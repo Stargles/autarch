@@ -85,7 +85,8 @@ DRIVER = textwrap.dedent('''
     discord.edit_thread = lambda ch, **k: None
     discord.edit_message = lambda ch, m, t: None
     discord.active_forum_threads = lambda role: []
-    discord.owner_messages_since = lambda cursor, threads=None: ([], cursor)
+    discord.recently_archived_threads = lambda role, since: []
+    discord.owner_messages_since = lambda cursor, threads=None, **kw: ([], cursor)
     _Popen = subprocess.Popen
     children = []
     launches = []
@@ -1065,21 +1066,145 @@ def check_worker_mail(tmp: Path) -> None:
             post.assert_any_call("thread-a", f"✉ this worker → worker {sibling}: compare notes")
             post.assert_any_call("thread-b", f"✉ worker {run_id} → this worker: compare notes")
             post.side_effect = RuntimeError("Discord is unavailable")
+            assert cli("send", sibling, "still delivered")[0] == 0
+            assert "Discord mirror failed" in errors.getvalue()
+            post.reset_mock()
             assert cli("send", "principal", "got first and second")[0] == 0
+            post.assert_not_called()
         with (patch.object(wait, "STATE", state), patch.object(wait, "ROOT", tmp),
               patch.object(sys, "argv", ["wait.py", "1"]), patch.object(wait.time, "sleep") as sleep,
               redirect_stdout(io.StringIO()) as printed):
-            assert wait.main() == 0 and "1 message(s) from workers:" in printed.getvalue()
+            assert wait.main() == 0 and "1 unread message(s):" in printed.getvalue()
             sleep.assert_not_called()
         rc, shown = cli("inbox", "--for", "principal", "--mark-read")
         assert rc == 0 and f"{run_id}: got first and second" in shown and msg.notice(state) is None
-        assert "Discord mirror failed" in errors.getvalue()
         assert cli("send", "unknown", "no")[0] == cli("send", finished, "no")[0] == 2
         assert "unknown or finished" in errors.getvalue()
         assert cli("send", run_id, "secrets/example.txt")[0] == cli("send", run_id, "é" * 2049)[0] == 2
         preamble = worker.preamble(worker.WorkerRun(run_id, "mail test"))
         assert f"{tmp}\\autarch\\state\\mail\\{run_id}" in preamble
         assert f"msg.py inbox --for {run_id} --mark-read" in preamble
+        assert 'msg.py send owner "your reply"' in preamble
+
+
+def check_workflow_chat(tmp: Path) -> None:
+    from argparse import Namespace
+    from datetime import timedelta
+
+    import discord
+    import msg
+    import run
+    import worker
+    import workflows
+
+    state = tmp / "workflow-chat"
+    registry = state / "workers"
+    registry.mkdir(parents=True)
+    director, child = "d" * 32, "c" * 32
+    owner = "test-owner"
+    live_thread, reopened, archived, chat, commands = (str(10**17 + i) for i in range(1, 6))
+    base = 10**17 + 10
+    at = run.now()
+
+    def message(offset, text, *, author=owner, bot=False):
+        return {"id": str(base + offset), "content": text, "timestamp": at.isoformat(),
+                "author": {"id": author, "bot": bot}}
+
+    owner_post = message(1, "Please check the first result.")
+    records = {live_thread: [owner_post, message(2, "Runner post", author="runner", bot=True),
+                             message(3, "Other user", author="other"), message(4, "Owner bot", bot=True)],
+               reopened: [message(5, "/stop")], archived: [message(6, "Can you follow up?")]}
+    thread_rows = {tid: {"id": tid, "last_message_id": ms[-1]["id"],
+                         "thread_metadata": {"archived": tid == archived, "archive_timestamp": at.isoformat()}}
+                   for tid, ms in records.items()}
+    api = {"channels": {"chat": chat, "commands": commands, "workflows": "forum"},
+           "owner_ids": [owner], "token": "mock"}
+
+    def recent(tid, limit=50, after=None):
+        return [m for m in records.get(tid, ()) if int(m["id"]) > int(after or 0)][-limit:]
+
+    def create(role, title, opening, *, on_create):
+        assert role == "workflows" and len(title) <= 100
+        on_create(live_thread)
+
+    stdout, inbox = io.StringIO(), io.StringIO()
+    with (patch.object(run, "STATE", state), patch.object(run, "RUNTIME", state / "runtime.json"),
+          patch.object(msg, "STATE", state), patch.object(worker, "WORKERS", registry), patch.object(worker, "STATE", state),
+          patch.object(worker, "alive", return_value=True), patch.object(discord, "settings", return_value=api),
+          patch.object(discord, "active_forum_threads", return_value=[thread_rows[reopened]]),
+          patch.object(discord, "_req", return_value={"threads": [thread_rows[archived]], "has_more": False}) as request,
+          patch.object(discord, "recent", side_effect=recent), patch.object(discord, "get_thread", side_effect=thread_rows.get),
+          patch.object(discord, "new_thread", side_effect=create) as starter,
+          patch.object(discord, "edit_message") as edit_starter, patch.object(discord, "edit_thread") as edit,
+          patch.object(discord, "post_to") as post, patch.object(run, "log"),
+          patch.object(run.feed, "Feed"), redirect_stdout(stdout)):
+        parent = worker.WorkerRun(director, "Research Director")
+        parent.register()
+        child_title = "Check first result " + "x" * 70
+        agent = worker.WorkerRun(child, child_title, director)
+        agent.record["pool"] = "codex"
+        assert parent.post_title("🛠 Research Director · Codex · low") == "🛠 Research Director · Codex · low"
+        agent.show_post_stage(Namespace(title=child_title), "preparing", "Starting.")
+        title, opening = starter.call_args.args[1:]
+        assert title.startswith("🛠 ↳ subagent of Research Director: Check first result")
+        assert opening.startswith("-# Subagent of Research Director\n")
+        tid, title = worker.open_post(child_title, "Codex", "low", "Test brief", agent)
+        assert tid == live_thread and len(title) <= 100 and "↳ subagent of Research Director" in title
+        edit_starter.assert_called_once_with(tid, tid, "-# Subagent of Research Director\nWorking.")
+        worker.close_post(tid, title, True, time.time(), agent)
+        assert edit.call_args.kwargs["name"].startswith("✅ ↳ subagent of Research Director")
+        edit.reset_mock()
+
+        msg.store(state, "principal", child, "Earlier principal mail", at - timedelta(seconds=1), "test")
+        post.reset_mock()
+        runner = run.Runner()
+        runner.started_at = at - timedelta(seconds=1)
+        runner.poll_owner()
+        assert runner.pending_owner == []  # even a slash command in a workflow stays in that workflow
+        request.assert_called_once_with("GET", "/channels/forum/threads/archived/public?limit=100", "mock")
+        assert post.call_count == 3
+        post.assert_any_call(live_thread, "-# 📨 delivered to the agent", nonce=f"w{owner_post['id']}")
+        for tid, offset in ((reopened, 5), (archived, 6)):
+            post.assert_any_call(tid, "-# This agent has finished. The principal can start a follow-up.",
+                                 nonce=f"w{base + offset}")
+        assert [item.kwargs for item in edit.call_args_list] == [{"archived": False}, {"archived": True}]
+        assert all(item.args == (archived,) for item in edit.call_args_list)
+        assert len(msg.unread_paths(state, "principal")) == 3
+        assert not msg.unread_paths(state, director)
+
+        with patch.dict(os.environ, {msg.RUN_ID_ENV: child}), redirect_stdout(inbox):
+            assert msg.main(["inbox", "--mark-read"]) == 0
+            assert msg.main(["send", "owner", "I checked the first result."]) == 0
+        assert "owner: OWNER (in your thread): Please check the first result." in inbox.getvalue().splitlines()[0]
+        assert "Earlier principal mail" in inbox.getvalue().splitlines()[1]
+        assert len(inbox.getvalue().splitlines()) == 3
+        reply = "**Agent reply**\nI checked the first result."
+        post.assert_called_with(live_thread, reply)
+        post.reset_mock()
+
+        # Simulate a Discord receipt lost before the cursor was saved, after the worker read the mail.
+        runner.cursor[live_thread] = live_thread
+        runner.next_poll = 0
+        runner.poll_owner()
+        post.assert_called_once_with(live_thread, "-# 📨 delivered to the agent", nonce=f"w{owner_post['id']}")
+        assert not msg.unread_paths(state, child)
+        assert len(msg.unread_paths(state, "principal")) == 3
+
+        agent.record["pool"] = "muse"
+        agent.register()
+        records[live_thread].append(message(7, "Can you check again?"))
+        runner.next_poll = 0
+        post.reset_mock()
+        runner.poll_owner()
+        post.assert_called_once_with(live_thread,
+                                     "-# The principal received your message. Muse handles its task outside this thread.",
+                                     nonce=f"w{base + 7}")
+        assert not msg.unread_paths(state, child)
+        assert len(msg.unread_paths(state, "principal")) == 4
+
+    print("Mocked #workflows round trip")
+    print(inbox.getvalue().splitlines()[0])
+    print(reply)
 
 
 def check_handoffs(tmp: Path) -> None:
@@ -1108,13 +1233,16 @@ def check_handoffs(tmp: Path) -> None:
         assert worker.wrap_up("clear", None) == 0 and not worker.wrap_up_requested("abc123")
     assert "HANDOFF NOTE" in worker.CLAUDE_REMINDER and "just finish normally" in worker.CLAUDE_REMINDER
 
-    def spawn(cmd):
+    def spawn(cmd, *, env):
+        assert env[worker.RUN_ID_ENV] == cmd[-1]
+        assert env[worker.PARENT_RUN_ID_ENV] == "director"
         started.append(cmd)
         return 1
 
     with (patch.object(worker, "WORKERS", workers), patch.object(worker, "STATE", state),
           patch.object(worker, "ROOT", tmp / "no-stop-here"),
-          patch.object(worker, "spawn_detached", side_effect=spawn)):
+          patch.object(worker, "spawn_detached", side_effect=spawn),
+          patch.dict(os.environ, {worker.RUN_ID_ENV: "director"})):
         workers.mkdir(parents=True)
         (state / "tmp").mkdir()
         a = Namespace(title="Big job", brief="Do the big job.", claude_api=True, model="sonnet", effort=None)
@@ -1122,15 +1250,19 @@ def check_handoffs(tmp: Path) -> None:
         assert "Continuation started" in line and len(started) == 1, line
         assert not (notes / "r0.md").exists(), "the note outlived the start of its continuation"
         request = json.loads(next((state / "tmp").glob("worker-*.json")).read_text(encoding="utf-8"))
+        registration = json.loads(next(workers.glob("*.json")).read_text(encoding="utf-8"))
+        assert request["parent_run_id"] == registration["parent_run_id"] == "director"
         assert request["title"] == "Big job (cont.)" and request["cont"] == 1 and request["claude_api"] is True
         assert request["model"] == "sonnet" and request["brief"].startswith("Do the big job.")
         assert "Left: step two" in request["brief"] and request["original_brief"] == "Do the big job."
         for p in (state / "tmp").glob("worker-*.json"):
             p.unlink()
-        assert "Continuation started" in worker.continue_after_handoff(Namespace(**request), "r1", report)
+        with patch.dict(os.environ, {worker.RUN_ID_ENV: "previous-worker"}):
+            assert "Continuation started" in worker.continue_after_handoff(Namespace(**request), "r1", report)
         assert len(started) == 2
         request2 = json.loads(next((state / "tmp").glob("worker-*.json")).read_text(encoding="utf-8"))
         assert request2["cont"] == 2 and request2["title"] == "Big job (cont. 2)"
+        assert request2["parent_run_id"] == "director"
         assert request2["brief"].count("Handoff note from the previous worker") == 1, "notes stacked in the brief"
         line = worker.continue_after_handoff(Namespace(**request2), "r2", report)
         assert "no new worker was started" in line and len(started) == 2, line
@@ -2257,12 +2389,15 @@ def check_memguard(tmp: Path) -> None:
     # No browser is started. The child actually invokes webbrowser with the inherited
     # setting, but patches its Windows fallback so a regression cannot open Kevin's Edge.
     env = worker.worker_environment(dict(os.environ, browser="owner-browser", rclone_auth_no_open_browser="false"),
-                                    "browser-selftest")
+                                    "browser-selftest", "director")
     assert "browser" not in env and "rclone_auth_no_open_browser" not in env
+    assert worker.PARENT_RUN_ID_ENV not in worker.worker_environment(env, "top-level")
     probe = ("import os, webbrowser\n"
              "def unexpected(*args): raise AssertionError('default browser fallback')\n"
              "os.startfile = unexpected\n"
              "assert os.environ['RCLONE_AUTH_NO_OPEN_BROWSER'] == 'true'\n"
+             "assert os.environ['AUTARCH_RUN_ID'] == 'browser-selftest'\n"
+             "assert os.environ['AUTARCH_PARENT_RUN_ID'] == 'director'\n"
              "assert webbrowser.open('https://example.invalid/?a=b&c=d')\n")
     test = subprocess.run([sys.executable, "-B", "-c", probe], env=env, creationflags=NO_WINDOW,
                           timeout=10, capture_output=True)
@@ -3789,6 +3924,9 @@ def check_librarian(tmp: Path) -> None:
                        "why trying it could address the weakness"))
             assert not main[2] and main[0].effort == "high"
             assert "WHAT AUTARCH ALREADY KNOWS (follow it)" in main[3] and pack.strip() in main[3], run.librarian_note
+            assert ("Where the task brief conflicts with this pack, follow the brief only if it gives a reason "
+                    "for departing from the pack. Otherwise follow the pack. Report every conflict in your final report."
+                    in main[3])
             assert all(f"[{ident}] (open) — Critical detail {i}" in main[3] for i, ident in enumerate(omitted))
             assert f"[{ops_id}]" not in main[3]
             assert main[3].index("## Primary references") < main[3].index("Before making anything")
@@ -4110,10 +4248,12 @@ def check_muse_pool(tmp: Path) -> None:
           patch.object(muse, "ROOT", root), patch.object(muse, "STATE", state / "muse"),
           patch.object(muse, "TMP", scratch), patch.object(muse, "now", return_value=at),
           patch.object(muse, "access_token", return_value="fake"), patch.object(muse, "api", side_effect=gmail)):
-        req = dict(title="Review input", brief=brief, muse=True, attach=[str(root / "input.txt")])
+        req = dict(title="Review input", brief=brief, muse=True, attach=[str(root / "input.txt")],
+                   parent_run_id="director")
         worker.request_path(run_id).write_text(json.dumps(req), encoding="utf-8")
         assert worker.run_detached(run_id) == 1
         result = json.loads((worker.RESULTS / f"{run_id}.json").read_text(encoding="utf-8"))
+        assert result["parent_run_id"] == "director"
         assert events == ["send", "trash"]
         assert result["pool"] == "muse" and result["model"] == "Muse (external)"
         assert result["muse_status"] == "needs_owner" and result["code"] == 1
@@ -4421,12 +4561,26 @@ def check_release(tmp: Path) -> None:
     output = io.StringIO()
     finding = "The music could not be heard on the customer surface."
     message_id = str(1 << 57)
+    maker, director, sibling, critic, direct_child, unknown = (f"{i:032x}" for i in range(1, 7))
+    workers = state / "workers"
+    results = workers / "runs" / "results"
+    results.mkdir(parents=True)
 
-    def verdict(result, target=artifact):
-        return release.main(["verdict", str(target), "--result", result,
-                             "--critic-report", str(report), "--critic-run-id", "critic-sample",
-                             "--reference", "Rival demo", "--reference", "Previous catalogue",
-                             "--finding", finding])
+    def worker_row(run_id, title, parent_run_id=None, *, finished=None):
+        folder = workers if finished is None else results
+        record = {"title": title, "parent_run_id": parent_run_id}
+        if finished is not None:
+            record["finished"] = finished
+        (folder / f"{run_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def verdict(result, target=artifact, critic_id=critic, maker_id=None):
+        args = ["verdict", str(target), "--result", result,
+                "--critic-report", str(report), "--critic-run-id", critic_id,
+                "--reference", "Rival demo", "--reference", "Previous catalogue",
+                "--finding", finding]
+        if maker_id:
+            args.extend(("--maker-run-id", maker_id))
+        return release.main(args)
 
     def check():
         return release.main(["check", str(artifact)])
@@ -4442,22 +4596,41 @@ def check_release(tmp: Path) -> None:
 
     with (patch.object(release, "STATE", state), patch.object(worker, "ROOT", repo),
           patch.object(worker, "prepare_knowledge") as prepare,
-          patch.object(worker, "perform_pool", return_value=0) as pool, redirect_stdout(output)):
+          patch.object(worker, "perform_pool", return_value=0) as pool,
+          patch.dict(os.environ, {worker.RUN_ID_ENV: ""}), redirect_stdout(output)):
         assert verdict("PASS") == 1  # A missing report cannot clear the gate.
         report.write_text(finding, encoding="utf-8")
         assert check() == 1 and sha256 in output.getvalue()
-        assert verdict("PASS") == 0 and check() == 0, output.getvalue()
+        worker_row(maker, "Maker", director, finished=time.time())
+        worker_row(director, "Critic and director")
+        worker_row(sibling, "Critic from the director", director, finished=time.time())
+        worker_row(direct_child, "Critic from the maker", maker)
+        assert verdict("PASS", critic_id=unknown) == 1
+        assert verdict("PASS", critic_id=maker) == 1
+        assert verdict("PASS", critic_id=sibling) == 1  # Missing maker ID cannot hide a shared launcher.
+        assert verdict("PASS", critic_id=sibling, maker_id=maker) == 1
+        assert verdict("PASS", critic_id=director, maker_id=maker) == 1
+        assert verdict("PASS", critic_id=direct_child, maker_id=maker) == 1
+        assert check() == 1
+        worker_row(critic, "Critic independent")
+        assert verdict("PASS", maker_id=critic) == 1
+        with patch.dict(os.environ, {worker.RUN_ID_ENV: maker}):
+            assert verdict("PASS", maker_id=maker) == 1
+        with patch.dict(os.environ, {worker.RUN_ID_ENV: critic}):
+            assert verdict("PASS", maker_id=maker) == 0 and check() == 0, output.getvalue()
         decision = release.Decision(artifact)
         row = decision.read("verdict")
         assert row["sha256"] == sha256 and row["artifact"] == str(artifact.resolve())
-        assert row["critic_report"] == str(report.resolve()) and row["critic_run_id"] == "critic-sample"
+        assert row["critic_report"] == str(report.resolve()) and row["critic_run_id"] == critic
+        assert row["maker_run_id"] == maker
+        assert verdict("PASS", critic_id=director) == 1  # Retain known maker provenance across verdicts.
         assert row["date"] and row["references"] == ["Rival demo", "Previous catalogue"]
 
         artifact.write_bytes(b"second render")
         assert check() == 1
         artifact.write_bytes(b"first render")
-        assert verdict("FAIL") == 0 and check() == 1 and "has a FAIL verdict" in output.getvalue()
-        assert verdict("CANNOT_JUDGE") == 0 and check() == 1
+        assert verdict("FAIL", critic_id=maker) == 0 and check() == 1 and "has a FAIL verdict" in output.getvalue()
+        assert verdict("CANNOT_JUDGE", critic_id=unknown) == 0 and check() == 1
         assert "has a CANNOT_JUDGE verdict" in output.getvalue()
 
         brief = f"<!-- release: {artifact.name} -->\nUpload the PDF."
@@ -4501,6 +4674,10 @@ def check_release(tmp: Path) -> None:
         package.mkdir()
         page = package / "copy.md"
         page.write_text("Listing copy", encoding="utf-8")
+        (workers / f"{critic}.json").unlink()
+        worker_row(critic, "Critic independent", finished=time.time() - 31 * 86400)
+        assert verdict("PASS", package) == 1
+        worker_row(critic, "Critic independent", finished=time.time())
         assert verdict("PASS", package) == 0
         assert release.main(["check", str(package)]) == 0
         original = release.artifact_hash(package)
@@ -4576,6 +4753,7 @@ def run_checks(tmp: Path, *, require_clean: bool) -> list[str]:
             check_claude_api(tmp)
             check_claude_wrapper(tmp)
             check_worker_mail(tmp)
+            check_workflow_chat(tmp)
             check_handoffs(tmp)
             check_handoff_reminders(tmp)
             check_worker_stop(tmp)

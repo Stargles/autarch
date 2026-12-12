@@ -15,8 +15,10 @@ import mimetypes
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -114,6 +116,23 @@ def active_forum_threads(forum_role: str) -> list[dict]:
     return [t for t in active["threads"] if t.get("parent_id") == forum]
 
 
+def recently_archived_threads(forum_role: str, since: datetime):
+    """Public threads archived since the previous poll, newest archive first."""
+    s = settings()
+    forum = s["channels"][forum_role]
+    query = {"limit": 100}
+    while True:
+        page = _req("GET", f"/channels/{forum}/threads/archived/public?{urllib.parse.urlencode(query)}", s["token"])
+        for thread in page["threads"]:
+            archived_at = thread["thread_metadata"]["archive_timestamp"]
+            if datetime.fromisoformat(archived_at) < since:
+                return
+            yield thread
+        if not page["has_more"] or not page["threads"]:
+            return
+        query["before"] = archived_at
+
+
 def get_thread(thread_id: str) -> dict:
     return _req("GET", f"/channels/{thread_id}", settings()["token"])
 
@@ -202,7 +221,8 @@ def recent(role_or_id: str, limit: int = 50, after: str | None = None) -> list[d
     return sorted(msgs, key=lambda m: int(m["id"]))
 
 
-def owner_messages_since(cursor: dict, threads: dict[str, str] | None = None) -> tuple[list[dict], dict]:
+def owner_messages_since(cursor: dict, threads: dict[str, str] | None = None,
+                         *, on_thread_error=None) -> tuple[list[dict], dict]:
     """New owner-authored messages in every owner-facing channel since `cursor`.
 
     cursor maps channel id -> last seen message id. A channel with no cursor starts
@@ -214,17 +234,25 @@ def owner_messages_since(cursor: dict, threads: dict[str, str] | None = None) ->
     found = []
     sources = [(s["channels"][r], r) for r in ("chat", "commands")] + list((threads or {}).items())
     for ch, role in sources:
-        if ch not in cursor:
-            if ch in (threads or {}):
-                cursor[ch] = ch  # the starter message id equals the thread id
-            else:
-                latest = recent(ch, limit=1)
-                cursor[ch] = latest[-1]["id"] if latest else "0"
-                continue
-        msgs = recent(ch, limit=100, after=cursor[ch])
+        is_thread = ch in (threads or {})
+        if ch not in cursor and not is_thread:
+            latest = recent(ch, limit=1)
+            cursor[ch] = latest[-1]["id"] if latest else "0"
+            continue
+        start = cursor.get(ch, ch)  # a forum starter shares its thread's ID
+        try:
+            msgs = recent(ch, limit=100, after=start)
+        except DiscordError as e:
+            if not is_thread or on_thread_error is None:
+                raise
+            on_thread_error(ch, e)
+            continue
+        cursor[ch] = start
         for m in msgs:
             cursor[ch] = m["id"]
-            if m.get("author", {}).get("id") in s["owner_ids"] and (m.get("content") or m.get("attachments")):
+            author = m.get("author") or {}
+            if (author.get("id") in s["owner_ids"] and not author.get("bot") and not m.get("webhook_id")
+                    and (m.get("content") or m.get("attachments"))):
                 found.append({
                     "channel": role,
                     "id": m["id"],

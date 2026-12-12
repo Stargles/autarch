@@ -1,10 +1,10 @@
-"""Local worker mail with a best-effort copy in the existing #workflows posts.
+"""Local worker mail and replies in the worker's #workflows post.
 
-    python autarch/msg.py send <run-id|pid|exact title|principal> "text" [--from <run-id>]
+    python autarch/msg.py send <run-id|pid|exact title|principal|owner> "text" [--from <run-id>]
     python autarch/msg.py inbox [--for <run-id|principal>] [--mark-read]
     python autarch/msg.py list
 
-Use literal, non-secret text only. Messages are visible in Discord.
+Use literal, non-secret text only. Mail to the principal stays in its mailbox.
 """
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def unread_paths(state: Path, who: str) -> list[Path]:
 def notice(state: Path) -> str | None:
     count = len(unread_paths(state, "principal"))
     if count:
-        return f"{count} message(s) from workers: python autarch/msg.py inbox --for principal --mark-read"
+        return f"{count} unread message(s): python autarch/msg.py inbox --for principal --mark-read"
     return None
 
 
@@ -114,6 +114,41 @@ def mirror(state: Path, active: dict[str, dict], mail: dict) -> None:
             print(f"Mail delivered; Discord mirror failed for worker {who}.", file=sys.stderr)
 
 
+def store(state: Path, sender: str, to: str, text: str, now: datetime, key: str) -> None:
+    folder = mailbox(state, to)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{now:%Y%m%dT%H%M%S.%fZ}-{key}-{sender}.json"
+    if path.exists() or (mailbox(state, to, read=True) / path.name).exists():
+        return  # a Discord retry must not redeliver even after the inbox was read
+    data = {"from": sender, "to": to, "at": now.isoformat(timespec="microseconds"), "text": text}
+    atomic_write(path, json.dumps(data, ensure_ascii=False), state / "tmp")
+
+
+def deliver_owner(state: Path, thread: str, message: dict, run_id: str | None, destination: str) -> None:
+    """File authenticated Discord mail and notify the principal."""
+    text = "\n".join(part for part in (message["text"].strip(), *filter(None, message["attachments"])) if part)
+    if SECRET_PATH.search(text):
+        raise MailError("Keep secrets and their paths out of thread chat.")
+    at = datetime.fromisoformat(message["at"])
+    key = f"discord-{int(message['id'])}"
+    if run_id:
+        store(state, "owner", run_id, f"OWNER (in your thread): {text}", at, key)
+    summary = " ".join(text.splitlines())
+    store(state, "owner", "principal", f"To {destination} in #workflows <#{thread}>: {summary}", at, key)
+
+
+def reply_to_owner(active: dict[str, dict], sender: str, text: str) -> None:
+    import discord
+
+    if sender == "principal" or not (thread := active[sender].get("thread_id")):
+        raise MailError("Only an active worker with a #workflows post can reply to the owner.")
+    try:
+        discord.post_to(str(thread), f"**Agent reply**\n{text}")
+    except Exception as exc:
+        raise MailError("Could not post the agent reply to Discord.") from exc
+    print("Posted to your #workflows thread.", flush=True)
+
+
 def send(state: Path, target: str, text: str, sender: str | None, caller: str) -> None:
     if not text.strip() or len(text.encode("utf-8")) > MAX_BYTES:
         raise MailError(f"Message must be nonempty and at most {MAX_BYTES} UTF-8 bytes.")
@@ -125,23 +160,25 @@ def send(state: Path, target: str, text: str, sender: str | None, caller: str) -
     active = active_by_id(state)
     if sender != "principal" and sender not in active:
         raise MailError("Sender is not an active worker.")
+    if target == "owner":
+        if caller != sender:
+            raise MailError("An owner reply must come from the worker itself.")
+        reply_to_owner(active, sender, text)
+        return
     to = recipient(target, active)
-    folder = mailbox(state, to)
-    folder.mkdir(parents=True, exist_ok=True)
-    now = datetime.now(timezone.utc)
-    data = {"from": sender, "to": to, "at": now.isoformat(timespec="microseconds"), "text": text}
-    path = folder / f"{now:%Y%m%dT%H%M%S.%fZ}-{uuid.uuid4().hex}-{sender}.json"
-    atomic_write(path, json.dumps(data, ensure_ascii=False), state / "tmp")
+    store(state, sender, to, text, datetime.now(timezone.utc), uuid.uuid4().hex)
     print(f"Delivered to {to}.", flush=True)
-    mirror(state, active, data)
+    if to != "principal":
+        mirror(state, active, {"from": sender, "to": to, "text": text})
 
 
 def inbox(state: Path, who: str, mark_read: bool) -> None:
+    paths = sorted(unread_paths(state, who), key=lambda path: not path.name.endswith("-owner.json"))
     shown = False
-    for path in unread_paths(state, who):
+    for path in paths:
         try:
             msg = json.loads(path.read_text(encoding="utf-8"))
-            sender = address(msg["from"])
+            sender = "owner" if msg["from"] == "owner" else address(msg["from"])
             at = fmt_local(datetime.fromisoformat(msg["at"]), date=True)
             content = msg["text"]
             if msg["to"] != who or not isinstance(content, str) or SECRET_PATH.search(content):

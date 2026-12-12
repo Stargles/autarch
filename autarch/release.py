@@ -5,7 +5,8 @@
   python autarch/release.py override ARTIFACT --approval ID --reason "..." --finding "..."
 
 Repeat --reference for each comparison and --finding for each open issue. The critic run ID
-defaults to AUTARCH_RUN_ID. Set --critic-run-id for a report from outside the current worker.
+defaults to AUTARCH_RUN_ID. Use --critic-run-id when recording a report outside a worker.
+Provide --maker-run-id when known. A critic launched by a worker needs a recorded maker ID.
 
 A direct owner message must start with "Override release <SHA-256>". An approved decision can
 instead put that line in the approval request. In both cases the owner reply must be in the
@@ -156,12 +157,55 @@ def nonblank(value: str) -> str:
     return value.strip()
 
 
+def worker_record(run_id: str) -> dict:
+    if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        return {}
+    workers = STATE / "workers"
+    for directory in (workers, workers / "runs" / "results"):
+        try:
+            record = json.loads((directory / f"{run_id}.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue  # the finished result is saved before the registration disappears
+        if not isinstance(record, dict) or not isinstance(record.get("title"), str):
+            raise ValueError("Invalid worker record.")
+        return record
+    return {}
+
+
+def require_independent_critic(critic_run_id: str, maker_run_id: str | None) -> None:
+    caller = os.environ.get("AUTARCH_RUN_ID")
+    if caller and caller != critic_run_id:
+        raise ValueError("A worker must record PASS under its own critic run ID.")
+    critic = worker_record(critic_run_id)
+    finished = critic.get("finished")
+    if finished is not None and (not isinstance(finished, (int, float))
+                                 or finished < datetime.now(timezone.utc).timestamp() - 30 * 86400):
+        raise ValueError("PASS requires a critic who finished within the last 30 days.")
+    if not critic.get("title", "").startswith("Critic"):
+        raise ValueError("PASS requires a registered or recently finished worker titled Critic.")
+
+    critic_parent = critic.get("parent_run_id")
+    if not maker_run_id:
+        if critic_parent:
+            raise ValueError("Provide --maker-run-id to check a critic launched by another worker.")
+        return
+    maker = worker_record(maker_run_id)
+    if not maker:
+        raise ValueError("Provide the run ID of a registered or recorded maker.")
+    maker_parent = maker.get("parent_run_id")
+    if (critic_run_id in (maker_run_id, maker_parent)
+            or critic_parent and critic_parent in (maker_run_id, maker_parent)):
+        raise ValueError("PASS requires a critic independent of the maker and its launching worker.")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     verdict = commands.add_parser("verdict", help="record a critic verdict for the current bytes")
     verdict.add_argument("--critic-report", required=True, type=Path)
     verdict.add_argument("--critic-run-id", type=nonblank, default=os.environ.get("AUTARCH_RUN_ID"))
+    verdict.add_argument("--maker-run-id", type=nonblank,
+                         help="worker that produced the artifact, when known")
     verdict.add_argument("--result", required=True, choices=RESULTS)
     verdict.add_argument("--reference", action="append", required=True, type=nonblank)
     commands.add_parser("check", help="check whether the current bytes may be released")
@@ -186,9 +230,16 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"Expected a critic report file: {report}")
             if not args.critic_run_id:
                 raise ValueError("Provide --critic-run-id or run verdict from the critic worker.")
-            receipt = Decision(args.artifact).write(
+            decision = Decision(args.artifact)
+            previous_maker = decision.read("verdict").get("maker_run_id")
+            maker_run_id = previous_maker or args.maker_run_id
+            if args.result == "PASS":
+                if previous_maker and args.maker_run_id and args.maker_run_id != previous_maker:
+                    raise ValueError("The maker run ID differs from the one recorded for these bytes.")
+                require_independent_critic(args.critic_run_id, maker_run_id)
+            receipt = decision.write(
                 "verdict", id=uuid.uuid4().hex, critic_report=str(report),
-                critic_run_id=args.critic_run_id, result=args.result,
+                critic_run_id=args.critic_run_id, maker_run_id=maker_run_id, result=args.result,
                 references=args.reference, open_findings=args.finding,
             )
         else:

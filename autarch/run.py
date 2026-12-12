@@ -41,6 +41,7 @@ import kb_sleep  # noqa: E402
 import scheduler  # noqa: E402
 import process_guard as procs  # noqa: E402
 import remind  # noqa: E402
+import workflows  # noqa: E402
 from clock import eastern_instants, eastern_local, fmt_local, localize_log  # noqa: E402
 from state_io import atomic_write  # noqa: E402
 
@@ -729,13 +730,40 @@ class Runner:
                     threads[r["thread"]] = f"approval {r['id']}"
         except (OSError, ValueError):
             pass
+        poll_started = now()
+        since = datetime.fromisoformat(self.cursor.get(workflows.ARCHIVE_CURSOR, self.started_at.isoformat()))
+        worker_threads, complete = workflows.owner_threads(STATE, self.cursor, since, log)
+        threads.update(worker_threads)
+        failed_threads = set()
+
+        def thread_error(tid, error):
+            failed_threads.add(tid)
+            log(f"Discord thread {tid} poll or delivery failed ({type(error).__name__}).")
+
         try:
-            msgs, self.cursor = discord.owner_messages_since(self.cursor, threads)
+            msgs, cursor = discord.owner_messages_since(self.cursor, threads, on_thread_error=thread_error)
         except Exception as e:
             log(f"discord poll failed: {e}")
             return
+        owner_chat = []
+        for message in msgs:
+            role = message["channel"]
+            if not role.startswith("workflow "):
+                owner_chat.append(message)
+                continue
+            tid = role.split(" ", 1)[1]
+            if tid in failed_threads:
+                continue
+            try:
+                workflows.route_owner(STATE, tid, message)
+            except (OSError, ValueError, discord.DiscordError) as e:
+                cursor[tid] = self.cursor.get(tid, tid)
+                thread_error(tid, e)
+        if complete and failed_threads.isdisjoint(worker_threads):
+            cursor[workflows.ARCHIVE_CURSOR] = poll_started.isoformat()
+        self.cursor = cursor
         save_state(STATE / "discord-cursor.json", self.cursor)
-        for m in msgs:
+        for m in owner_chat:
             text = m["text"].strip()
             cmd = text.lower().split()[0] if text else ""
             if cmd == "/status":

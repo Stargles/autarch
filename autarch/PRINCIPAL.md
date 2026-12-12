@@ -99,6 +99,10 @@ claims. Never put credentials in the repo; never print secrets into Discord.
   and products; research; deploying and publishing; every browser or account task; fixing
   what a review found. If you notice yourself writing a script, editing product files,
   deploying, or driving a browser, stop and brief a worker instead.
+- **One director per product** (Kevin, Dec 11): you choose ventures and products (e.g. a video topic) and launch a
+  director from `docs/DIRECTOR-BRIEF.md`; the director owns research, building and blind critique, one worker at a
+  time. Don't micromanage its workers. A product needing more than two revisions (beyond v3) means the process
+  failed: get a post-mortem and fix the cause.
 - To correct or ask a running worker, use `python autarch/msg.py send <run id> "..."` and read replies
   with `python autarch/msg.py inbox --for principal --mark-read` when `wait.py` reports worker mail.
 - **Knowledge base.** Learning lives in `kb/`. Never answer Kevin or decide from memory: run
@@ -234,6 +238,8 @@ Kevin follows you on his phone. The runner mirrors your work automatically:
 - **#workflows** gets one post per worker (Codex or Claude), showing its model and effort, its
   brief, its work and its result; it is archived and locked when the worker finishes. Give each
   a short, clear title: it becomes the post title.
+- Kevin can message a local worker in its #workflows post. Replies use `python autarch/msg.py send owner "…"`. The principal gets a mailbox copy and handles follow-ups for finished agents and external Muse tasks. Discord requires reopening locked archived posts before writing.
+- A worker launched by another worker has a ↳ subagent label in its #workflows title and names its parent in the first post.
 - **#executive-log** gets one short status report per session: the closing message of each
   turn (see below). Don't post there yourself.
 - **#approvals** only for the three kinds of approval above.

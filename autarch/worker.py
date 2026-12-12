@@ -98,6 +98,8 @@ from clock import fmt_local  # noqa: E402
 from msg import RUN_ID_ENV  # noqa: E402
 from state_io import atomic_write  # noqa: E402
 
+PARENT_RUN_ID_ENV = "AUTARCH_PARENT_RUN_ID"
+
 BROWSER_MARKER = re.compile(r"<!--\s*browser\s*-->", re.I)
 RELEASE_MARKER = re.compile(r"<!--[ \t]*release[ \t]*:[ \t]*", re.I)
 DEFAULT_STOP_AT_USED = 95.0   # config.json codex.stop_at_used_percent overrides it (Kevin 2026-12-06: 100)
@@ -161,7 +163,7 @@ Customer-facing text (listings, pages, guides, posts, emails, video scripts) fol
 If you put anything live or start an open loop outside this repo (a new account, channel, listing, page, post, comment, submission for review, message awaiting a reply), add or update its row in ops/WATCHLIST.md before you finish (follow that file's format), and say so in your report.
 A very long job may stop at a clean point instead of running out of room. If you do, end your final report with a line `HANDOFF NOTE` followed by what is done, what is left and which files you touched; one continuation worker will pick it up from there. If the job is nearly finished, just finish it.
 Between steps (after each file you finish, each command, each page), check whether {root}\\autarch\\state\\wrapup\\ALL or {root}\\autarch\\state\\wrapup\\{run_id} exists. If either does, start nothing new: finish or undo only the step in hand, save your work to files, clean up as above, and end your report with `HANDOFF NOTE` and what is done, what is left and the files you touched.
-Between steps also check for `.json` files in `{root}\\autarch\\state\\mail\\{run_id}` and, if any, run `python autarch/msg.py inbox --for {run_id} --mark-read` (principal mail can change your task, sibling mail is information).
+Between steps also check for `.json` files in `{root}\\autarch\\state\\mail\\{run_id}` and, if any, run `python autarch/msg.py inbox --for {run_id} --mark-read`. Owner messages appear first. Address them promptly and reply in your thread with `python autarch/msg.py send owner "your reply"`. Principal mail can also change your task, and sibling mail is information.
 To ask the principal or tell a sibling something, use `python autarch/msg.py send principal|<run id> "..."` with non-secret text and keep working without waiting for an answer.
 {kb_preflight}
 Before finishing, record anything a future worker must know (a measured result, a platform rule, or a failure and its fix) with `python autarch/kb.py new ...`.
@@ -697,22 +699,26 @@ def note(item: dict) -> str | None:
     return None
 
 
-def worker_environment(env, run_id: str) -> dict:
-    """Keep automatic browser handoffs out of the owner's desktop in unattended runs."""
+def worker_environment(env, run_id: str, parent_run_id: str | None = None) -> dict:
+    """Set worker identity and suppress automatic browser handoffs."""
     overrides = {RUN_ID_ENV: run_id,
                  # Successful no-op, so Python's webbrowser doesn't fall back to os.startfile.
                  # Use an executable, not cmd.exe: URLs are untrusted command arguments.
                  "BROWSER": f'"{Path(sys.executable).as_posix()}" -I -c pass %s',
                  "RCLONE_AUTH_NO_OPEN_BROWSER": "true"}
-    return {**{k: v for k, v in env.items() if k.upper() not in overrides}, **overrides}
+    child_env = {k: v for k, v in env.items() if k.upper() not in overrides and k.upper() != PARENT_RUN_ID_ENV}
+    if parent_run_id:
+        overrides[PARENT_RUN_ID_ENV] = parent_run_id
+    return {**child_env, **overrides}
 
 
 class WorkerRun:
-    def __init__(self, run_id: str, title: str):
+    def __init__(self, run_id: str, title: str, parent_run_id: str | None = None):
         self.registry = WORKERS / f"{run_id}.json"
         pid = os.getpid()
         self.record = {"pid": pid, "born": memguard.created_at(pid), "title": title,
-                       "started": time.time(), "stop_protocol": 1}
+                       "started": time.time(), "stop_protocol": 1, "parent_run_id": parent_run_id}
+        self.parent_title = self._parent_title(parent_run_id)
         self.proc = None
         self.job = self.lock = None     # the memory guard: every process this run starts lives in self.job
         self.browser_lock = None
@@ -726,6 +732,29 @@ class WorkerRun:
         self.librarian_deadline = 0.0
         self.librarian_note = ""
         self.sleep_deadline = None
+
+    @staticmethod
+    def _parent_title(run_id: str | None) -> str:
+        if not run_id or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            return ""
+        for folder in (WORKERS, RESULTS):
+            try:
+                row = json.loads((folder / f"{run_id}.json").read_text(encoding="utf-8"))
+                return " ".join(row["title"].split()) or run_id
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                continue
+        return run_id
+
+    def post_title(self, title: str) -> str:
+        if self.parent_title:
+            parent = fit_name(self.parent_title, limit=28)
+            title = f"🛠 ↳ subagent of {parent}: {title.removeprefix('🛠 ')}"
+        return fit_name(title)
+
+    def post_parent(self, message: str) -> str:
+        if self.parent_title:
+            return f"-# Subagent of {self.parent_title[:150]}\n{message}"
+        return message
 
     def register(self) -> None:
         _atomic_write(self.registry, json.dumps(self.record, ensure_ascii=False))
@@ -807,7 +836,8 @@ class WorkerRun:
         # Only the pool posts the full brief, after its own checks and redaction.
         label = self.record["pool"]
         task = a.title[:60] if label != "claude_api" else "Claude API worker"
-        title = fit_name(f"🛠 {task} · {label} · {stage}")
+        title = self.post_title(f"🛠 {task} · {label} · {stage}")
+        message = self.post_parent(message)
         self.pending_post = title
         try:
             if tid := self.record.get("thread_id"):
@@ -863,7 +893,7 @@ class WorkerRun:
         if self.librarian and (time.monotonic() >= self.librarian_deadline or wrap_up_requested(self.registry.stem)):
             raise LibrarianInterrupted
         env = os.environ if kw.get("env") is None else kw["env"]
-        kw["env"] = worker_environment(env, self.registry.stem)
+        kw["env"] = worker_environment(env, self.registry.stem, self.record["parent_run_id"])
         proc = self.proc = job.spawn(cmd, **kw)   # created suspended, put in the job, then resumed
         if self.librarian and time.monotonic() >= self.librarian_deadline:
             job.terminate()   # the deadline may have passed while the process was being assigned
@@ -913,10 +943,10 @@ Write-Output "$($r.ReturnValue) $($r.ProcessId)"
 """
 
 
-def spawn_detached(cmd: list[str]) -> int:
+def spawn_detached(cmd: list[str], *, env: dict) -> int:
     data = json.dumps({
         "command": subprocess.list2cmdline(cmd), "cwd": str(Path.cwd()),
-        "flags": subprocess.DETACHED_PROCESS, "environment": [f"{k}={v}" for k, v in os.environ.items()],
+        "flags": subprocess.DETACHED_PROCESS, "environment": [f"{k}={v}" for k, v in env.items()],
     }).encode("ascii")
     command = base64.b64encode(WMI_CREATE.encode("utf-16-le")).decode("ascii")
     p = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
@@ -941,7 +971,8 @@ def preamble(run: "WorkerRun") -> str:
         return ""  # the librarian has its own role and must not take on maker duties
     context = getattr(run, "kb_context", "")
     block = ("WHAT AUTARCH ALREADY KNOWS (follow it)\n"
-             "If this conflicts with the task brief below, follow the brief.\n\n"
+             "Where the task brief conflicts with this pack, follow the brief only if it gives a reason "
+             "for departing from the pack. Otherwise follow the pack. Report every conflict in your final report.\n\n"
              f"{context.rstrip()}\n\n") if context else ""
     preflight = (
         "Start with the librarian's pack below." if getattr(run, "kb_pack", False) is True else
@@ -1428,7 +1459,7 @@ def run_detached(run_id: str) -> int:
 
 
 def run_request(a, run_id: str) -> int:
-    run = WorkerRun(run_id, a.title)
+    run = WorkerRun(run_id, a.title, getattr(a, "parent_run_id", None))
     out, err = io.StringIO(), io.StringIO()
     rc = 1
     handoff_line = guard_line = ""
@@ -1515,6 +1546,7 @@ def run_request(a, run_id: str) -> int:
                         output = head.rstrip("\n") + "\n\n" + line + "\n" + (sep + tail if sep else "")
                 _atomic_write(RESULTS / f"{run_id}.json", json.dumps({
                     "title": a.title, "finished": time.time(), "ok": rc == 0, "code": rc,
+                    "parent_run_id": run.record["parent_run_id"],
                     **({k: run.record.get(k) for k in ("pool", "model", "muse_status", "muse_task_id")}
                        if getattr(a, "muse", False) else {}),
                     "workflow_thread_id": run.record.get("thread_id"),
@@ -1531,16 +1563,21 @@ def run_request(a, run_id: str) -> int:
 def start_detached(a: argparse.Namespace, brief: str, run_id: str) -> int:
     request = request_path(run_id)
     sleep = getattr(a, "kb_sleep", False)
+    parent_run_id = getattr(a, "parent_run_id", os.environ.get(RUN_ID_ENV) or None)
     # KB sleep already holds the admission lock. Other callers publish the newborn
     # worker before its child can enter run_request and before KB sleep can scan.
     with contextlib.nullcontext() if sleep else scheduler.locked(STATE):
         try:
-            _atomic_write(request, json.dumps(dict(vars(a), brief=brief), ensure_ascii=False))
-            pid = spawn_detached([sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), "--_run", run_id])
+            _atomic_write(request, json.dumps(
+                dict(vars(a), brief=brief, parent_run_id=parent_run_id), ensure_ascii=False))
+            pid = spawn_detached(
+                [sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), "--_run", run_id],
+                env=worker_environment(os.environ, run_id, parent_run_id),
+            )
             if not sleep:
                 WORKERS.mkdir(parents=True, exist_ok=True)
                 row = {"pid": pid, "born": memguard.created_at(pid), "title": a.title,
-                       "started": time.time(), "stop_protocol": 1}
+                       "started": time.time(), "stop_protocol": 1, "parent_run_id": parent_run_id}
                 _atomic_write(WORKERS / f"{run_id}.json", json.dumps(row, ensure_ascii=False))
             return pid
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
@@ -1889,25 +1926,25 @@ def open_post(task: str, label: str, effort: str, brief: str, run: WorkerRun):
     run.check_stop()
     if getattr(run, "librarian", False) is True:
         return None, ""
-    title = f"\U0001f6e0 {task.strip()[:60]} · {label} · {effort}"
+    title = run.post_title(f"\U0001f6e0 {task.strip()[:60]} · {label} · {effort}")
     shown = brief.strip() if len(brief) <= 3300 else brief.strip()[:3300] + " …"
     librarian = getattr(run, "librarian_note", "")
     kb_note = (f"{librarian}\n" if librarian else
                "-# KB step failed. Starting without injected context.\n" if getattr(run, "kb_failed", False) else "")
-    opening = (f"**Worker** · **{label}** · effort **{effort}**\n"
-               f"-# started {fmt_local(time.time())}\n{kb_note}**Brief**\n{shown}")
+    opening = run.post_parent(f"**Worker** · **{label}** · effort **{effort}**\n"
+                              f"-# started {fmt_local(time.time())}\n{kb_note}**Brief**\n{shown}")
     run.record["post_started"] = time.time()
     run.register()
     try:
         if tid := run.record.get("thread_id"):
-            discord.edit_thread(tid, name=fit_name(title))
+            discord.edit_thread(tid, name=title)
             try:
-                discord.edit_message(tid, tid, "Working.")
+                discord.edit_message(tid, tid, run.post_parent("Working."))
             except Exception as e:
                 print(f"[worker] could not update workflow starter: {e}", file=sys.stderr)
             discord.post_to(tid, opening)
         else:
-            discord.new_thread("workflows", fit_name(title), opening, on_create=run.bind_thread)
+            discord.new_thread("workflows", title, opening, on_create=run.bind_thread)
     except Exception as e:
         print(f"[worker] could not open a #workflows post: {e}", file=sys.stderr)
     return run.record.get("thread_id"), title
